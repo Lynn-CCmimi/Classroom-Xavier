@@ -352,12 +352,30 @@ $('#runBtn').onclick = async () => {
     if (error) throw error;
     if (!data.ok) { toast('已按最新日期重新分好。云端整理还没接上，邮件仍按每小时自动更新'); return; }
     const since = (S.state.last_run || {}).at;
-    ui.running = { since, until: Date.now() + 10 * 60000 };
+    ui.running = { since, until: Date.now() + 10 * 60000, rid: data.request_id || null, tries: 0 };
     btn.classList.add('busy');
     toast(data.throttled ? '刚刚已经在整理了，稍等几分钟' : '已经叫云端去整理邮件了，大概 3–5 分钟，新邮件会自己飞进来');
-    watchRun();
+    if (ui.running.rid) setTimeout(checkFire, 4000); else watchRun();
   } catch (e) { toast('触发失败：' + (e.message || e)); }
 };
+// 先确认云端接住了请求（几秒内有结果），再慢慢等它整理完
+async function checkFire() {
+  const run = ui.running;
+  if (!run) return;
+  try {
+    const db = await sb();
+    const { data, error } = await db.rpc('desk_run_check', { p_request_id: run.rid });
+    if (error) throw error;
+    if (data.state === 'pending' && ++run.tries < 8) { setTimeout(checkFire, 5000); return; }
+    if (data.state === 'failed') {
+      ui.running = null; $('#runBtn').classList.remove('busy');
+      const why = { 401: '口令失效了，要在 Routine 页面重新生成', 400: 'Routine 可能被暂停了', 429: '这一小时点太多次了，稍后再试' }[data.status];
+      toast('云端没接住：' + (why || `${data.status || ''} ${data.message || ''}`.trim()));
+      return;
+    }
+  } catch (e) { /* 查不到就照常等结果 */ }
+  watchRun();
+}
 async function watchRun() {
   if (!ui.running) return;
   if (Date.now() > ui.running.until) { ui.running = null; $('#runBtn').classList.remove('busy'); toast('云端整理这次没有回音，可以稍后再点一次'); return; }
