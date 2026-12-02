@@ -1,0 +1,506 @@
+// 桌面灵动岛：手机/iPad 直接打开 desk.html；Mac 胶囊加载 desk.html?capsule（WKWebView，见 Code/desk-island）。
+// 数据：desk_items / desk_state（邮件待办、会议、手动待办、状态）+ 课堂系统的成绩/学生/设置（算补考）。
+// 本地预览：desk.html?dev —— 用 dev-seed.json + 假邮件，不碰后台。
+import * as L from './desklogic.js';
+
+const CONFIG = window.CLASSROOM_CONFIG || {};
+const DEV = location.protocol === 'file:' || /[?&]dev\b/.test(location.search);
+const CAPSULE = /[?&]capsule\b/.test(location.search);
+const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.desk;
+const post = msg => { try { bridge && bridge.postMessage(msg); } catch (e) { /* 浏览器里没有 */ } };
+const $ = s => document.querySelector(s);
+const h = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const ls = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 隐私模式 */ } } };
+
+const S = { classes: [], students: [], exams: [], settings: {}, items: [], state: {}, cal: { days: {} } };
+const ui = { open: new Set(), view: CAPSULE ? 'pill' : 'panel', running: null, lastRender: new Set() };
+
+if (CAPSULE) { document.body.classList.add('capsule'); document.body.dataset.view = 'pill'; }
+
+// ---------- 后台 ----------
+let client = null;
+async function sb() {
+  if (client) return client;
+  const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm');
+  client = createClient(CONFIG.url, CONFIG.anonKey);
+  return client;
+}
+async function all(table, q = x => x) {
+  const db = await sb(); const out = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await q(db.from(table).select('*')).range(from, from + 999);
+    if (error) throw error;
+    out.push(...data); if (data.length < 1000) break;
+  }
+  return out;
+}
+async function write(fn) {
+  if (DEV) return;
+  const db = await sb(); const { error, data } = await fn(db);
+  if (error) { toast('没存上：' + (error.message || error)); throw error; }
+  return data;
+}
+
+async function loadCore() {
+  try { S.cal = await (await fetch('calendar.json?v=' + L.ymd(new Date()))).json(); } catch (e) { /* 没有也能用 */ }
+  if (DEV) {
+    const d = await (await fetch('dev-seed.json')).json();
+    Object.assign(S, { classes: d.classes, students: d.students, exams: d.exams, settings: d.settings || {} });
+    // 假的成绩簿：10H 的「听写3」有 3 个人没考
+    const c = S.classes.find(x => x.id === 'G10H') || S.classes[0];
+    const roster = S.students.filter(s => s.class_id === c.id && s.active !== false);
+    S.settings.current_term = 'Q2';
+    S.settings.gb_config = { [`${c.id}|Q2`]: { items: [{ id: 'dv3', name: '听写3', group: 'g', mode: 'raw', max: 50 }], tracks: { std: { cats: [{ id: 'c', groups: [{ id: 'g' }] }] } } } };
+    S.exams = S.exams.concat(roster.slice(3).map(s => ({ student_id: s.id, term: 'Q2', name: '听写3', raw: '40', score: 40, grade: 'B' })));
+    return;
+  }
+  const [classes, students, settings] = await Promise.all([all('cls_classes', q => q.order('sort')), all('cls_students'), all('cls_settings')]);
+  S.settings = Object.fromEntries(settings.map(r => [r.key, r.value]));
+  const term = S.settings.current_term || 'Q1';
+  S.exams = await all('cls_exams', q => q.eq('term', term));
+  Object.assign(S, { classes, students });
+}
+async function loadDesk() {
+  if (DEV) { if (!S.items.length) S.items = devItems(); return; }
+  const [items, state] = await Promise.all([all('desk_items', q => q.eq('hidden', false).eq('done', false)), all('desk_state')]);
+  S.items = items;
+  S.state = Object.fromEntries(state.map(r => [r.key, r.value]));
+}
+const setState = async (key, value) => { S.state[key] = value; await write(db => db.from('desk_state').upsert({ key, value, updated_at: new Date().toISOString() })); };
+
+// ---------- 派生 ----------
+const term = () => S.settings.current_term || 'Q1';
+const stuById = id => S.students.find(s => s.id === id);
+const clsName = id => (S.classes.find(c => c.id === id) || {}).name || '';
+const stuLabel = s => s ? `${clsName(s.class_id)} ${s.num ?? ''} ${s.name}` : '';
+function exemptCfg() { return S.state.makeup_exempt || { students: [], items: [] }; }
+
+function buildItems(now = new Date()) {
+  const out = [];
+  for (const it of S.items) {
+    if (it.kind === 'meeting') continue;   // 会议进时间轴
+    out.push({ ...it, due: it.due_at, id: it.id });
+  }
+  const mk = S.state.makeup || {};
+  L.computeMakeups({ classes: S.classes, students: S.students, exams: S.exams, settings: S.settings, term: term(), exempt: exemptCfg(), deadline: mk.deadline || null, now })
+    .forEach(m => out.push(m));
+  const quads = { q1: [], q2: [], q3: [], q4: [] };
+  out.forEach(it => quads[L.quadrantOf(it, now)].push(it));
+  Object.keys(quads).forEach(k => { quads[k] = L.sortItems(quads[k]); });
+  return quads;
+}
+
+// 她的学校日历里本来就有课，标题形如「09E (D3 P2)（PAL 线上日）」：有这种就用日历的课、从里面认 Day，不再套课表
+// 「(D4 P1)」这个标记会议也会带（如 DEPT MTG），所以「是课」还要求标题以班号开头
+const DAYTAG = /\(D(\d)\s*P(\d)\)/;
+const CLASS_RE = { test: t => DAYTAG.test(t) && /^\s*0?\d{1,2}[A-Z]\b/.test(t) };
+const cleanClass = t => t.replace(DAYTAG, '').replace(/^0(\d)/, '$1').replace(/\s+/g, ' ').trim();
+function timelineEvents(now = new Date()) {
+  const date = L.ymd(now);
+  const d = L.dayOf(date, S.cal, S.settings.day_override);
+  const today = S.items.filter(it => it.kind === 'meeting' && it.starts_at && L.ymd(new Date(it.starts_at)) === date);
+  const calClasses = today.filter(it => CLASS_RE.test(it.title));
+  const tagged = today.find(it => DAYTAG.test(it.title));
+  if (tagged && !d.manual && !d.day) { d.day = +tagged.title.match(DAYTAG)[1]; d.fromCal = true; }
+  const evs = calClasses.length ? [] : L.classesOn(date, d.day).map(e => ({ ...e, id: 'c:' + date + e.title + +e.start }));
+  today.forEach(it => {
+    const isClass = CLASS_RE.test(it.title);
+    evs.push({ kind: isClass ? 'class' : 'meeting', id: it.id, title: cleanClass(it.title), room: it.location || '', start: new Date(it.starts_at), end: it.ends_at ? new Date(it.ends_at) : new Date(+new Date(it.starts_at) + 3600000), url: it.url });
+  });
+  evs.sort((a, b) => a.start - b.start);
+  const upcoming = S.items.filter(it => it.kind === 'meeting' && !CLASS_RE.test(it.title) && it.starts_at && +L.startOfDay(new Date(it.starts_at)) > +L.endOfDay(now) && +new Date(it.starts_at) < +now + 7 * 86400000)
+    .sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at));
+  return { day: d, evs, upcoming };
+}
+
+// ---------- 渲染 ----------
+const hm = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+const WD = '日一二三四五六';
+
+function renderHeader(now) {
+  const { day } = timelineEvents(now);
+  $('#today').innerHTML = `<b>${now.getMonth() + 1}月${now.getDate()}日 周${WD[now.getDay()]}</b>
+    <button class="daychip ${day.day ? 'set' : ''}" id="dayBtn" title="${day.fromCal ? '从你的学校日历认出来的' : '今天是 Day 几（和课堂系统共用）'}">${day.day ? 'D' + day.day : 'Day ?'}</button>
+    <span class="note">${h(day.note)}</span>`;
+  $('#dayBtn').onclick = openDayPicker;
+  const st = L.staleness((S.state.last_run || {}).at, now);
+  const hl = $('#health'); hl.textContent = DEV ? '本地预览' : st.text; hl.className = 'health' + (st.stale && !DEV ? ' stale' : '');
+}
+
+function renderTimeline(now) {
+  const { day, evs, upcoming } = timelineEvents(now);
+  const tl = $('#timeline');
+  if (!evs.length) {
+    tl.innerHTML = `<div class="tl-empty">${day.day ? '今天没有课' : '今天是 Day 几？点上面的「Day ?」设一下，课表就出来了'}</div>`;
+  } else {
+    tl.innerHTML = evs.map(e => {
+      const past = +e.end < +now, cur = +e.start <= +now && +now < +e.end, soon = !cur && +e.start > +now && +e.start - +now < 15 * 60000;
+      return `<div class="ev ${e.kind === 'meeting' ? 'meet' : ''} ${past ? 'past' : ''} ${cur ? 'now' : ''} ${soon ? 'soon' : ''}"><span class="t">${hm(e.start)}</span><b>${h(e.title)}</b>${e.room ? `<span class="r">${h(e.room)}</span>` : ''}</div>`;
+    }).join('');
+    const cur = tl.querySelector('.now, .soon') || [...tl.querySelectorAll('.ev')].find(x => !x.classList.contains('past'));
+    if (cur) tl.scrollLeft = Math.max(0, cur.offsetLeft - 40);
+  }
+  const up = upcoming.slice(0, 3).map(it => { const d = new Date(it.starts_at); return `周${WD[d.getDay()]} ${hm(d)} ${h(cleanClass(it.title))}`; });
+  $('#timeline').insertAdjacentHTML('afterend', '');
+  let u = $('#upcoming'); if (!u) { u = document.createElement('div'); u.id = 'upcoming'; u.className = 'upcoming'; tl.after(u); }
+  u.innerHTML = up.length ? '接下来：' + up.join(' · ') : '';
+  u.hidden = !up.length;
+}
+
+function cardHtml(it, now) {
+  const open = ui.open.has(it.id);
+  const due = it.due ? L.dueLabel(it.due, now) : '';
+  const over = it.due && +new Date(it.due) < +now;
+  if (it.kind === 'makeup') {
+    const dl = (S.state.makeup || {}).deadline;
+    const mails = S.items.filter(x => x.kind === 'email' && (x.student_ids || []).length);
+    const rows = it.students.map(s => {
+      const mail = mails.find(x => x.student_ids.includes(s.id));
+      return `<div class="mkrow"><span class="nm">${s.num ?? ''} ${h(s.name)}</span>
+        ${mail ? `<a href="${h(mail.url || '#')}" target="_blank" rel="noopener" title="${h(mail.title)}">✉</a>` : ''}
+        <input data-score="${h(s.id)}" placeholder="${it.item.mode === 'letter' ? 'A+…F' : it.item.max ? '/' + it.item.max : '分数'}" inputmode="decimal">
+        <button data-skip="${h(s.id)}" title="这个人这一项不用补">不补</button></div>`;
+    }).join('');
+    return `<div class="card" data-id="${h(it.id)}"><div class="body" data-toggle>
+      <div class="tt">${h(it.title)}</div>
+      <div class="sub"><span>${it.students.length} 人没考</span>${dl ? `<span class="due ${over ? 'over' : ''}">登分截止 ${h(L.dueLabel(it.due, now))}</span>` : '<span>登分截止日未知</span>'}</div>
+      ${open ? `<div class="mk">${rows}</div>` : ''}</div></div>`;
+  }
+  const stus = (it.student_ids || []).map(stuById).filter(Boolean);
+  return `<div class="card" data-id="${h(it.id)}">
+    <button class="ck" data-done title="做完了" aria-label="做完了"></button>
+    <div class="body" data-toggle>
+      <div class="tt">${h(it.title)}</div>
+      <div class="sub">${due ? `<span class="due ${over ? 'over' : ''}">${h(due)}</span>` : ''}${it.sender ? `<span>${h(it.sender)}</span>` : ''}${it.kind === 'email' ? '<span class="tag mail">邮件</span>' : ''}${stus.map(s => `<span class="tag stu">${h(stuLabel(s))}</span>`).join('')}</div>
+      ${open && (it.action || it.detail) ? `<div class="det">${it.action ? '<b>要做：</b>' + h(it.action) + '\n' : ''}${h(it.detail || '')}</div>` : ''}
+      ${open ? `<div class="acts">${it.url ? `<a href="${h(it.url)}" target="_blank" rel="noopener">打开邮件</a>` : ''}${it.kind === 'task' ? '<button data-del>删除</button>' : '<button data-hide>不用管</button>'}</div>` : ''}
+    </div></div>`;
+}
+
+let lastQuads = null;
+function render({ fly = false } = {}) {
+  const now = new Date();
+  renderHeader(now); renderTimeline(now);
+  const quads = buildItems(now);
+  lastQuads = quads;
+  const before = ui.lastRender;
+  const seenNow = new Set();
+  for (const q of ['q1', 'q2', 'q3', 'q4']) {
+    const sec = $(`.quad[data-q="${q}"]`);
+    const list = quads[q];
+    sec.querySelector('.n').textContent = list.length || '';
+    sec.querySelector('.list').innerHTML = list.length ? list.map(it => cardHtml(it, now)).join('') : `<div class="empty">${q === 'q1' ? '今天没有非做不可的 ✓' : '空'}</div>`;
+    list.forEach(it => seenNow.add(it.id));
+  }
+  ui.lastRender = seenNow;
+  bindCards();
+  // 按钮钉在两排格子之间的缝上（两排高度不一样时，网格正中不是缝）
+  const q1 = $('.quad[data-q="q1"]'), q2 = $('.quad[data-q="q2"]');
+  const rb = $('#runBtn');
+  rb.style.top = getComputedStyle(rb).position === 'absolute' ? (Math.max(q1.offsetHeight, q2.offsetHeight) + 5) + 'px' : '';
+  const cards = [...document.querySelectorAll('.card')];
+  if (fly) flyIn(cards);
+  else if (before.size) cards.filter(c => !before.has(c.dataset.id)).forEach(c => c.classList.add('fresh'));
+  updatePill(quads, now);
+}
+
+// 从中间按钮飞进各自的格子
+function flyIn(cards) {
+  const b = $('#runBtn').getBoundingClientRect();
+  const cx = b.left + b.width / 2, cy = b.top + b.height / 2;
+  cards.forEach((c, i) => {
+    const r = c.getBoundingClientRect();
+    c.style.transition = 'none';
+    c.style.transform = `translate(${cx - (r.left + r.width / 2)}px, ${cy - (r.top + r.height / 2)}px) scale(.2)`;
+    c.style.opacity = '0';
+  });
+  requestAnimationFrame(() => requestAnimationFrame(() => cards.forEach((c, i) => {
+    c.style.transition = `transform .62s cubic-bezier(.2,.9,.25,1.08) ${i * 45}ms, opacity .35s ${i * 45}ms`;
+    c.style.transform = ''; c.style.opacity = '';
+  })));
+}
+
+function bindCards() {
+  document.querySelectorAll('.card').forEach(card => {
+    const id = card.dataset.id;
+    const item = Object.values(lastQuads).flat().find(x => String(x.id) === id);
+    if (!item) return;
+    card.querySelector('[data-toggle]').onclick = e => {
+      if (e.target.closest('input,button,a')) return;
+      ui.open.has(id) ? ui.open.delete(id) : ui.open.add(id); render();
+    };
+    const done = card.querySelector('[data-done]'); if (done) done.onclick = () => markDone(item, card);
+    const del = card.querySelector('[data-del]'); if (del) del.onclick = () => removeTask(item, card);
+    const hide = card.querySelector('[data-hide]'); if (hide) hide.onclick = () => hideItem(item, card);
+    card.querySelectorAll('[data-score]').forEach(inp => {
+      inp.onfocus = () => post({ type: 'hold', on: true });
+      inp.onblur = () => post({ type: 'hold', on: false });
+      inp.onkeydown = e => { if (e.key === 'Enter') saveScore(item, inp.dataset.score, inp.value, inp); };
+    });
+    card.querySelectorAll('[data-skip]').forEach(b => b.onclick = () => skipMakeup(item, b.dataset.skip));
+  });
+}
+
+const leave = card => new Promise(r => { card.classList.add('leaving'); setTimeout(r, 320); });
+async function markDone(item, card) {
+  await leave(card);
+  const raw = S.items.find(x => x.id === item.id);
+  S.items = S.items.filter(x => x.id !== item.id); render();
+  const at = new Date().toISOString();
+  await write(db => db.from('desk_items').update({ done: true, done_at: at, updated_at: at }).eq('id', item.id));
+  toast(item.kind === 'email' ? '已完成，下次整理时会在 Gmail 标为已读' : '已完成', async () => {
+    S.items.push(raw); render();
+    await write(db => db.from('desk_items').update({ done: false, done_at: null }).eq('id', item.id));
+  });
+}
+async function removeTask(item, card) {
+  await leave(card);
+  const raw = S.items.find(x => x.id === item.id);
+  S.items = S.items.filter(x => x.id !== item.id); render();
+  await write(db => db.from('desk_items').delete().eq('id', item.id));
+  toast('已删除', async () => { S.items.push(raw); render(); await write(db => db.from('desk_items').insert(raw)); });
+}
+async function hideItem(item, card) {
+  await leave(card);
+  S.items = S.items.filter(x => x.id !== item.id); render();
+  await write(db => db.from('desk_items').update({ hidden: true, updated_at: new Date().toISOString() }).eq('id', item.id));
+  toast('不再显示', async () => { await write(db => db.from('desk_items').update({ hidden: false }).eq('id', item.id)); await loadDesk(); render(); });
+}
+async function saveScore(mk, sid, text, inp) {
+  const row = L.makeupCell(mk.item, sid, term(), text);
+  if (!row) { inp.style.borderColor = 'var(--red)'; toast('看不懂这个分数'); return; }
+  const prev = S.exams.find(e => e.student_id === sid && e.term === row.term && e.name === row.name);
+  S.exams = S.exams.filter(e => e !== prev).concat({ ...row, updated_at: new Date().toISOString() });
+  const idx = [...document.querySelectorAll(`.card[data-id="${CSS.escape(mk.id)}"] [data-score]`)].indexOf(inp);
+  render();
+  // 光标跳到下一个人，连着录
+  const next = document.querySelectorAll(`.card[data-id="${CSS.escape(mk.id)}"] [data-score]`)[Math.max(0, idx)];
+  if (next) next.focus();
+  await write(db => db.from('cls_exams').upsert(row, { onConflict: 'student_id,term,name' }));
+  const s = stuById(sid);
+  toast(`已录 ${s ? s.name : sid} ${mk.item.name} ${row.raw} → ${row.grade}`, async () => {
+    S.exams = S.exams.filter(e => !(e.student_id === sid && e.term === row.term && e.name === row.name));
+    if (prev) S.exams.push(prev);
+    render();
+    if (prev) await write(db => db.from('cls_exams').upsert(prev, { onConflict: 'student_id,term,name' }));
+    else await write(db => db.from('cls_exams').delete().eq('student_id', sid).eq('term', row.term).eq('name', row.name));
+  });
+}
+async function skipMakeup(mk, sid) {
+  const ex = exemptCfg(); const key = `${sid}|${mk.item.name}`;
+  const next = { ...ex, items: [...new Set([...(ex.items || []), key])] };
+  await setState('makeup_exempt', next); render();
+  const s = stuById(sid);
+  toast(`${s ? s.name : sid} 的${mk.item.name}不用补`, async () => { await setState('makeup_exempt', ex); render(); });
+}
+
+// ---------- 胶囊 ----------
+function updatePill(quads, now) {
+  const red = quads.q1;
+  const seen = new Set(ls.get('desk_seen_q1', []));
+  const unseen = red.filter(x => !seen.has(String(x.id)));
+  const { evs, day } = timelineEvents(now);
+  const next = evs.find(e => +e.end > +now);
+  const schoolDay = now.getDay() >= 1 && now.getDay() <= 5 && !/HOLIDAY|BREAK|NON.?WORKING/i.test(day.note);
+  const st = L.staleness((S.state.last_run || {}).at, now);
+  let text;
+  if (!DEV && st.stale) text = '⚠ ' + st.text;
+  else if (next) { const cur = +next.start <= +now; text = `${cur ? '正在' : '下节'} ${next.title} ${hm(next.start)}${next.room ? ' ' + next.room : ''}`; }
+  else if (!day.day && schoolDay && now.getHours() < 16) text = '今天 Day 几还没设';
+  else text = evs.length ? '今天的课上完了' : '今天没有课';
+  if (red.length) text = `${red.length} 件今天必须 · ` + text;
+  $('#pillText').textContent = text;
+  const pill = $('#pillInner');
+  pill.className = 'pill' + (red.length ? ' red' : !DEV && st.stale ? ' stale' : '') + (unseen.length ? ' flash' : '');
+  post({ type: 'state', text, red: red.length, flash: unseen.length > 0 });
+  // 新出现的「今天必须」或 10 分钟内开始的课/会：让胶囊自己弹开几秒
+  const known = new Set(ls.get('desk_known_q1', []));
+  const fresh = red.filter(x => !known.has(String(x.id)));
+  ls.set('desk_known_q1', red.map(x => String(x.id)));
+  const peeked = new Set(ls.get('desk_peeked_ev', []));
+  const soon = evs.find(e => +e.start > +now && +e.start - +now <= 10 * 60000 && !peeked.has(e.id));
+  if (soon) ls.set('desk_peeked_ev', [...peeked, soon.id].slice(-50));
+  if (CAPSULE && ui.view === 'pill' && (fresh.length && known.size || soon)) post({ type: 'peek', seconds: 6 });
+  if (ui.view === 'panel') markSeen(red);
+}
+let seenTimer = null;
+function markSeen(red) {
+  clearTimeout(seenTimer);
+  seenTimer = setTimeout(() => { ls.set('desk_seen_q1', red.map(x => String(x.id))); if (lastQuads) updatePillOnly(); }, 1500);
+}
+function updatePillOnly() { const p = $('#pillInner'); p.classList.remove('flash'); post({ type: 'state', text: $('#pillText').textContent, red: lastQuads.q1.length, flash: false }); }
+// Swift 调用：切换视图
+window.deskSetView = v => {
+  ui.view = v; document.body.dataset.view = v;
+  if (v === 'panel' && lastQuads) markSeen(lastQuads.q1);
+  if (v === 'panel') refresh();
+};
+$('#pill').onclick = () => post({ type: 'open' });
+window.deskRefresh = () => { coreAt = 0; return refresh(); };   // Mac 醒来时 Swift 调
+
+// ---------- 中间按钮：马上整理 ----------
+$('#runBtn').onclick = async () => {
+  const btn = $('#runBtn');
+  btn.classList.add('spin');
+  await refresh(false);
+  render({ fly: true });
+  setTimeout(() => btn.classList.remove('spin'), 700);
+  if (DEV) { toast('本地预览：不会真的去跑邮件整理'); return; }
+  try {
+    const db = await sb();
+    const { data, error } = await db.rpc('desk_run_now');
+    if (error) throw error;
+    if (!data.ok) { toast('已按最新日期重新分好。云端整理还没接上，邮件仍按每小时自动更新'); return; }
+    const since = (S.state.last_run || {}).at;
+    ui.running = { since, until: Date.now() + 10 * 60000 };
+    btn.classList.add('busy');
+    toast(data.throttled ? '刚刚已经在整理了，稍等几分钟' : '已经叫云端去整理邮件了，大概 3–5 分钟，新邮件会自己飞进来');
+    watchRun();
+  } catch (e) { toast('触发失败：' + (e.message || e)); }
+};
+async function watchRun() {
+  if (!ui.running) return;
+  if (Date.now() > ui.running.until) { ui.running = null; $('#runBtn').classList.remove('busy'); toast('云端整理这次没有回音，可以稍后再点一次'); return; }
+  await loadDesk();
+  const at = (S.state.last_run || {}).at;
+  if (at && at !== ui.running.since) {
+    ui.running = null; $('#runBtn').classList.remove('busy');
+    render(); toast('邮件整理完了'); return;
+  }
+  setTimeout(watchRun, 20000);
+}
+
+// ---------- 随手加 ----------
+$('#addForm').onsubmit = async e => {
+  e.preventDefault();
+  const inp = $('#addInput'); const text = inp.value.trim(); if (!text) return;
+  const p = L.parseTask(text);
+  const row = { id: crypto.randomUUID(), kind: 'task', title: p.title, weight: p.weight, due_at: p.due ? p.due.toISOString() : null, created_at: new Date().toISOString() };
+  S.items.push(row); inp.value = ''; render();
+  toast(p.due ? `已加，截止 ${L.dueLabel(p.due)}` : '已加（没写日期，放进「慢慢来」）');
+  await write(db => db.from('desk_items').insert({ ...row, done: false, hidden: false }));
+};
+$('#addInput').onfocus = () => post({ type: 'hold', on: true });
+$('#addInput').onblur = () => post({ type: 'hold', on: false });
+
+// ---------- Day 几 ----------
+function openDayPicker() {
+  const date = L.ymd(new Date());
+  const d = L.dayOf(date, S.cal, S.settings.day_override);
+  sheet(`<section><h4>今天（${date}）是 Day 几？</h4><div class="hint">学校日历 12 月还没填 Day 号。这里设了，课堂系统那边也一起生效。</div>
+    <div class="chips">${[1, 2, 3, 4, 5, 6, 7].map(n => `<button data-day="${n}" class="${d.day === n ? 'on' : ''}">D${n}</button>`).join('')}<button data-day="0" class="${d.day === 0 ? 'on' : ''}">停课</button>${d.manual ? '<button data-day="clear">清除</button>' : ''}</div></section>`);
+  $('#sheet').querySelectorAll('[data-day]').forEach(b => b.onclick = async () => {
+    // 先读最新的再合并，避免盖掉课堂系统那边刚改的
+    let ov = S.settings.day_override || {};
+    if (!DEV) { const db = await sb(); const { data } = await db.from('cls_settings').select('value').eq('key', 'day_override').maybeSingle(); ov = (data && data.value) || {}; }
+    ov = { ...ov };
+    if (b.dataset.day === 'clear') { const { day, ...rest } = ov[date] || {}; if (Object.keys(rest).length) ov[date] = rest; else delete ov[date]; }
+    else ov[date] = { ...(ov[date] || {}), day: +b.dataset.day };
+    S.settings.day_override = ov;
+    await write(db => db.from('cls_settings').upsert({ key: 'day_override', value: ov }));
+    closeSheet(); render();
+  });
+}
+
+// ---------- 设置 ----------
+$('#setBtn').onclick = () => {
+  const ex = exemptCfg();
+  const mk = S.state.makeup || {};
+  const names = (ex.students || []).map(id => { const s = stuById(id); return `<button data-unex="${h(id)}" title="点一下移出">${h(s ? stuLabel(s) : id)} ✕</button>`; }).join('');
+  const items = (ex.items || []).map(k => { const [sid, name] = k.split('|'); const s = stuById(sid); return `<button data-unitem="${h(k)}">${h(s ? s.name : sid)} · ${h(name)} ✕</button>`; }).join('');
+  sheet(`<section><h4>登分截止日</h4><div class="hint">学校发「登分系统开放」的邮件时，邮件整理会自动填上。过了这天，补考清单整个不再显示。</div>
+      <div class="row"><input type="date" id="dlInput" value="${h(mk.deadline || '')}"><button id="dlSave">保存</button>${mk.deadline ? '<button id="dlClear">清空</button>' : ''}</div></section>
+    <section><h4>整季不追补考的学生（${(ex.students || []).length}）</h4><div class="hint">分去别的老师班的、转学的。第一次打开时按「收起的原班里，不去 XCE、也不在现在的班上」自动算的，请核对。</div>
+      <div class="chips">${names || '<span class="hint">无</span>'}</div>
+      <div class="row" style="margin-top:8px"><input id="exAdd" placeholder="加一个：输入学号如 XH_3 或中文名" style="flex:1;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)"><button id="exAddBtn">加</button></div></section>
+    <section><h4>单项不补（${(ex.items || []).length}）</h4><div class="chips">${items || '<span class="hint">无</span>'}</div></section>
+    <section><h4>账号</h4><div class="row"><button id="logout">退出登录</button></div></section>`);
+  const box = $('#sheet');
+  box.querySelectorAll('[data-unex]').forEach(b => b.onclick = async () => { await setState('makeup_exempt', { ...ex, students: ex.students.filter(x => x !== b.dataset.unex) }); render(); $('#setBtn').onclick(); });
+  box.querySelectorAll('[data-unitem]').forEach(b => b.onclick = async () => { await setState('makeup_exempt', { ...ex, items: ex.items.filter(x => x !== b.dataset.unitem) }); render(); $('#setBtn').onclick(); });
+  $('#exAddBtn').onclick = async () => {
+    const q = $('#exAdd').value.trim(); if (!q) return;
+    const s = S.students.find(x => x.id === q) || S.students.find(x => x.name === q && x.active !== false);
+    if (!s) { toast('没找到这个学生'); return; }
+    await setState('makeup_exempt', { ...ex, students: [...new Set([...(ex.students || []), s.id])] }); render(); $('#setBtn').onclick();
+  };
+  $('#dlSave').onclick = async () => { await setState('makeup', { ...mk, deadline: $('#dlInput').value || null, source: 'manual' }); closeSheet(); render(); };
+  if ($('#dlClear')) $('#dlClear').onclick = async () => { await setState('makeup', { ...mk, deadline: null }); closeSheet(); render(); };
+  $('#logout').onclick = async () => { if (!DEV) { const db = await sb(); await db.auth.signOut(); } location.reload(); };
+};
+function sheet(html) {
+  const el = $('#sheet'); el.innerHTML = `<div class="box">${html}<button class="close" id="sheetClose">关闭</button></div>`; el.hidden = false;
+  post({ type: 'hold', on: true });
+  $('#sheetClose').onclick = closeSheet; el.onclick = e => { if (e.target === el) closeSheet(); };
+}
+function closeSheet() { $('#sheet').hidden = true; post({ type: 'hold', on: false }); }
+
+let toastTimer = null;
+function toast(msg, undo) {
+  const t = $('#toast'); clearTimeout(toastTimer);
+  t.innerHTML = `<span>${h(msg)}</span>${undo ? '<button id="undoBtn">撤销</button>' : ''}`; t.hidden = false;
+  if (undo) $('#undoBtn').onclick = () => { t.hidden = true; undo(); };
+  toastTimer = setTimeout(() => { t.hidden = true; }, undo ? 6000 : 3500);
+}
+
+// ---------- 刷新 ----------
+let coreAt = 0;
+async function refresh(doRender = true) {
+  try {
+    if (Date.now() - coreAt > 10 * 60000) { await loadCore(); coreAt = Date.now(); }
+    await loadDesk();
+    // 第一次用：算出整季不追的学生，存起来（之后以存的为准）
+    if (!DEV && !S.state.makeup_exempt) {
+      const auto = L.initialExempt({ classes: S.classes, students: S.students, settings: S.settings });
+      const yuchen = S.students.filter(s => /SHI,\s*YUCHEN/i.test(s.eng_name || '')).map(s => s.id);   // 去新加坡读书，不回来了
+      await setState('makeup_exempt', { students: [...new Set([...auto, ...yuchen])], items: [], computed_at: new Date().toISOString() });
+    }
+    if (doRender) render();
+  } catch (e) { console.error(e); post({ type: 'state', text: '⚠ 读取失败，稍后重试', red: 0, flash: false }); }
+}
+
+// ---------- 启动 ----------
+async function boot() {
+  if (!DEV) {
+    const db = await sb();
+    const { data } = await db.auth.getSession();
+    if (!data.session) {
+      $('#login').hidden = false; $('#pillText').textContent = '点这里登录';
+      $('#login').onsubmit = async e => {
+        e.preventDefault();
+        const email = `${$('#u').value.trim().toLowerCase()}@${CONFIG.emailDomain}`;
+        const { error } = await db.auth.signInWithPassword({ email, password: $('#p').value });
+        if (error) { $('#loginErr').textContent = '用户名或密码不对'; return; }
+        location.reload();
+      };
+      post({ type: 'state', text: '点这里登录', red: 0, flash: false });
+      return;
+    }
+  }
+  $('#desk').hidden = false;
+  await refresh();
+  // 正在打字（补考分数、加待办）或开着弹层时不重画，否则输到一半的东西会被冲掉
+  const busy = () => !$('#sheet').hidden || (document.activeElement && document.activeElement.matches('input'));
+  setInterval(() => { if (!busy()) refresh(); }, 60000);            // 每分钟看一眼新邮件 / 别处的改动
+  setInterval(() => { if (!busy() && lastQuads) render(); }, 30000); // 时间轴、截止时间跟着走
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+}
+boot();
+
+// ---------- 本地预览用的假数据 ----------
+function devItems() {
+  const now = new Date(); const at = (dd, hh = 23, mm = 59) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + dd, hh, mm).toISOString();
+  const s = (S.students.find(x => x.class_id === 'G10H') || S.students[0] || {}).id;
+  S.state = { last_run: { at: new Date(Date.now() - 40 * 60000).toISOString() }, makeup: { deadline: L.ymd(new Date(+now + 12 * 86400000)) }, makeup_exempt: { students: [], items: [] } };
+  return [
+    { id: 'd1', kind: 'email', title: 'Submission of Q2 grades — reminder', sender: 'HS Registrar', level: 'red', weight: 'high', due_at: at(1, 17, 0), action: '把 Q2 成绩交到 Schoology', detail: '截止明天下午 5 点。', url: 'https://mail.google.com/' },
+    { id: 'd2', kind: 'email', title: 'Re: absence on Monday', sender: 'Parent of 10H student', level: 'orange', weight: 'high', due_at: at(3), action: '回复家长，安排补考时间', student_ids: s ? [s] : [], url: 'https://mail.google.com/' },
+    { id: 'd3', kind: 'email', title: 'Christmas program costume list', sender: 'Activities', level: 'green', weight: 'normal', due_at: at(0, 16, 0), action: '看一眼名单' },
+    { id: 'd4', kind: 'task', title: '打印 9E 听写卷', weight: 'normal', due_at: at(0) },
+    { id: 'd5', kind: 'task', title: '整理 G10 口语录音', weight: 'normal' },
+    { id: 'd8', kind: 'meeting', title: '09E (D3 P2)（PAL 线上日）', starts_at: at(0, 8, 55), ends_at: at(0, 9, 45) },
+    { id: 'd9', kind: 'meeting', title: 'DEPT MTG (D4 P1)', starts_at: at(2, 8, 0), ends_at: at(2, 8, 50) },
+    { id: 'd6', kind: 'meeting', title: 'Dept meeting', starts_at: at(0, 15, 0), ends_at: at(0, 16, 0), location: 'J301' },
+    { id: 'd7', kind: 'meeting', title: 'PTC briefing', starts_at: at(2, 14, 0), location: 'AVR' },
+  ];
+}
