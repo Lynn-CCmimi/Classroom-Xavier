@@ -163,3 +163,23 @@ begin
   return jsonb_build_object('ok', true, 'request_id', rid);
 end $$;
 grant execute on function public.desk_run_now() to authenticated;
+
+-- 按钮发出请求后，页面用它看云端有没有接住（pg_net 异步发送，结果落在 net._http_response）。
+-- 返回 {state:'pending'} / {state:'ok'} / {state:'failed', status, message}
+create or replace function public.desk_run_check(p_request_id bigint)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare r record;
+begin
+  if not public.is_teacher() then raise exception 'forbidden'; end if;
+  begin
+    execute 'select status_code, error_msg, timed_out, left(content, 300) as content
+             from net._http_response where id = $1' into r using p_request_id;
+  exception when undefined_table or invalid_schema_name then
+    return jsonb_build_object('state', 'failed', 'message', 'pg_net 没装');
+  end;
+  if r is null then return jsonb_build_object('state', 'pending'); end if;
+  if r.status_code between 200 and 299 then return jsonb_build_object('state', 'ok'); end if;
+  return jsonb_build_object('state', 'failed', 'status', r.status_code,
+    'message', coalesce(r.error_msg, case when r.timed_out then 'timeout' end, r.content));
+end $$;
+grant execute on function public.desk_run_check(bigint) to authenticated;
