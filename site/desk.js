@@ -78,7 +78,7 @@ function exemptCfg() { return S.state.makeup_exempt || { students: [], items: []
 function buildItems(now = new Date()) {
   const out = [];
   for (const it of S.items) {
-    if (it.kind === 'meeting') continue;   // 会议进时间轴
+    if (it.kind === 'meeting' || it.kind === 'article') continue;   // 会议进时间轴，每日拓展文章单独一栏
     out.push({ ...it, due: it.due_at, id: it.id });
   }
   const mk = S.state.makeup || {};
@@ -177,10 +177,29 @@ function cardHtml(it, now) {
     </div></div>`;
 }
 
+// 每日拓展文章（kind = article）：不进四象限，单独一栏；点一下展开/收起，「读完了」= done
+function artHtml(it) {
+  const open = ui.open.has(String(it.id));
+  return `<div class="card art-card" data-id="${h(it.id)}">
+    <button class="ck" data-done title="读完了" aria-label="读完了"></button>
+    <div class="body" data-toggle>
+      <div class="tt">${h(it.title)}</div>
+      <div class="sub"><span>${h(it.sender || '每日拓展')}</span></div>
+      <div class="det art-text ${open ? '' : 'clip'}">${h(it.detail || '')}</div>
+    </div></div>`;
+}
+function renderArticles() {
+  const box = $('#art');
+  const arts = S.items.filter(it => it.kind === 'article' && !it.done)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  box.hidden = !arts.length;
+  box.innerHTML = arts.map(artHtml).join('');
+}
+
 let lastQuads = null;
 function render({ fly = false } = {}) {
   const now = new Date();
-  renderHeader(now); renderTimeline(now);
+  renderHeader(now); renderTimeline(now); renderArticles();
   const quads = buildItems(now);
   lastQuads = quads;
   const before = ui.lastRender;
@@ -223,7 +242,7 @@ function flyIn(cards) {
 function bindCards() {
   document.querySelectorAll('.card').forEach(card => {
     const id = card.dataset.id;
-    const item = Object.values(lastQuads).flat().find(x => String(x.id) === id);
+    const item = Object.values(lastQuads).flat().concat(S.items.filter(x => x.kind === 'article')).find(x => String(x.id) === id);
     if (!item) return;
     card.querySelector('[data-toggle]').onclick = e => {
       if (e.target.closest('input,button,a')) return;
@@ -511,6 +530,7 @@ function devItems() {
   const s = (S.students.find(x => x.class_id === 'G10H') || S.students[0] || {}).id;
   S.state = { last_run: { at: new Date(Date.now() - 40 * 60000).toISOString() }, makeup: { deadline: L.ymd(new Date(+now + 12 * 86400000)) }, makeup_exempt: { students: [], items: [] } };
   return [
+    { id: 'da', kind: 'article', title: '猜字游戏：学生"读得懂"的时候，语境替他们补了多少', sender: '每日拓展 · 2026-12-04', detail: '先做一个小实验。下面这句话，你不用查任何东西，直接填空：\n\n他把书放在桌___。\n\n你大概会填"子"。……', created_at: new Date().toISOString() },
     { id: 'd1', kind: 'email', title: 'Submission of Q2 grades — reminder', sender: 'HS Registrar', level: 'red', weight: 'high', due_at: at(1, 17, 0), action: '把 Q2 成绩交到 Schoology', detail: '截止明天下午 5 点。', url: 'https://mail.google.com/' },
     { id: 'd2', kind: 'email', title: 'Re: absence on Monday', sender: 'Parent of 10H student', level: 'orange', weight: 'high', due_at: at(3), action: '回复家长，安排补考时间', student_ids: s ? [s] : [], url: 'https://mail.google.com/' },
     { id: 'd3', kind: 'email', title: 'Christmas program costume list', sender: 'Activities', level: 'green', weight: 'normal', due_at: at(0, 16, 0), action: '看一眼名单' },

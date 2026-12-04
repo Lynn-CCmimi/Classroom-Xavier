@@ -148,3 +148,10 @@ body:not(.capsule) .pillwrap, body.capsule[data-view="panel"] .pillwrap { displa
   .add { position: fixed; left: 0; right: 0; bottom: 0; margin: 0; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: var(--bg); border-top: 1px solid var(--line); z-index: 6; }
   .today .note { display: none; }
 }
+
+/* 每日拓展文章：在时间轴和四象限之间单独一栏 */
+.art { margin: 6px 10px 0; display: grid; gap: 6px; }
+.art-card .det.art-text { white-space: pre-wrap; font-size: 12.5px; line-height: 1.65; margin-top: 4px; }
+.art-card .det.clip { max-height: 4.8em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
+.art-card .body { cursor: pointer; }
+.art[hidden] { display: none; }
