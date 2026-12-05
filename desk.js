@@ -655,8 +655,34 @@ async function boot() {
   setInterval(() => { if (!busy()) refresh(); }, 60000);            // 每分钟看一眼新邮件 / 别处的改动
   setInterval(() => { if (!busy() && lastQuads) render(); }, 30000); // 时间轴、截止时间跟着走
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  watchForUpdate(busy);
 }
 boot();
+
+// ---------- 自动换新版 ----------
+// 胶囊只在开机时加载一次网页；每 15 分钟看一眼代码有没有变，变了就在「收起 / 没在打字 / 没开弹层」时自己刷新
+async function codeStamp() {
+  const parts = await Promise.all(['desk.js', 'desklogic.js', 'desk.css', 'desk.html'].map(f =>
+    fetch(f + '?t=' + Date.now(), { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '')));
+  const s = parts.join('\u0000'); let x = 5381;
+  for (let i = 0; i < s.length; i++) x = (x * 33 + s.charCodeAt(i)) | 0;
+  return parts.some(p => !p) ? null : `${s.length}:${x}`;   // 有一个没取到就当这次没查成，不误判
+}
+async function watchForUpdate(busy) {
+  if (DEV) return;
+  let base = await codeStamp(), pending = false;
+  const idle = () => !busy() && (!CAPSULE || ui.view === 'pill' || document.hidden) && !polling.size;
+  const check = async () => {
+    if (!pending) {
+      const now = await codeStamp();
+      if (!base) { base = now; return; }
+      if (now && now !== base) pending = true;
+    }
+    if (pending && idle()) location.reload();
+  };
+  setInterval(check, 15 * 60000);
+  setInterval(() => { if (pending && idle()) location.reload(); }, 30000);   // 等到她收起胶囊再换
+}
 
 // ---------- 本地预览用的假数据 ----------
 function devItems() {
