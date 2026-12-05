@@ -221,7 +221,9 @@ function render({ fly = false } = {}) {
   // 按钮钉在两排格子之间的缝上（两排高度不一样时，网格正中不是缝）
   const q1 = $('.quad[data-q="q1"]'), q2 = $('.quad[data-q="q2"]');
   const rb = $('#runBtn');
-  rb.style.top = getComputedStyle(rb).position === 'absolute' ? (Math.max(q1.offsetHeight, q2.offsetHeight) + 5) + 'px' : '';
+  const seam = getComputedStyle(rb).position === 'absolute' ? (Math.max(q1.offsetHeight, q2.offsetHeight) + 5) + 'px' : '';
+  rb.style.top = seam;
+  $('#grid').style.setProperty('--seam', seam || '50%');   // 横向那根细线跟着按钮走
   const cards = [...document.querySelectorAll('.card')];
   if (fly) flyIn(cards);
   else if (before.size) cards.filter(c => !before.has(c.dataset.id)).forEach(c => c.classList.add('fresh'));
