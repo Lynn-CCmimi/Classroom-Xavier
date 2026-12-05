@@ -12,7 +12,7 @@ const $ = s => document.querySelector(s);
 const h = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const ls = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 隐私模式 */ } } };
 
-const S = { classes: [], students: [], exams: [], settings: {}, items: [], state: {}, cal: { days: {} } };
+const S = { classes: [], students: [], exams: [], settings: {}, items: [], state: {}, cmds: [], cal: { days: {} } };
 const ui = { open: new Set(), view: CAPSULE ? 'pill' : 'panel', running: null, lastRender: new Set() };
 
 if (CAPSULE) { document.body.classList.add('capsule'); document.body.dataset.view = 'pill'; }
@@ -62,8 +62,10 @@ async function loadCore() {
 }
 async function loadDesk() {
   if (DEV) { if (!S.items.length) S.items = devItems(); return; }
-  const [items, state] = await Promise.all([all('desk_items', q => q.eq('hidden', false).eq('done', false)), all('desk_state')]);
-  S.items = items;
+  const since = new Date(Date.now() - 3 * 86400000).toISOString();
+  const [items, state, cmds] = await Promise.all([all('desk_items', q => q.eq('hidden', false).eq('done', false)), all('desk_state'),
+    all('desk_commands', q => q.gte('created_at', since).order('created_at')).catch(() => [])]);   // 回复功能的表还没建时照常能用
+  S.items = items; S.cmds = cmds;
   S.state = Object.fromEntries(state.map(r => [r.key, r.value]));
 }
 const setState = async (key, value) => { S.state[key] = value; await write(db => db.from('desk_state').upsert({ key, value, updated_at: new Date().toISOString() })); };
@@ -167,13 +169,16 @@ function cardHtml(it, now) {
       ${open ? `<div class="mk">${rows}</div>` : ''}</div></div>`;
   }
   const stus = (it.student_ids || []).map(stuById).filter(Boolean);
+  const rp = it.kind === 'email' ? replyState(it.id) : null;
+  const rpTag = !rp ? '' : rp.stage === 'drafting' ? '<span class="tag rp">起草中…</span>' : rp.stage === 'sending' ? '<span class="tag rp">发送中…</span>'
+    : rp.stage === 'review' ? '<span class="tag rp on">草稿好了</span>' : '';
   return `<div class="card" data-id="${h(it.id)}">
     <button class="ck" data-done title="做完了" aria-label="做完了"></button>
     <div class="body" data-toggle>
       <div class="tt">${h(it.title)}</div>
-      <div class="sub">${due ? `<span class="due ${over ? 'over' : ''}">${h(due)}</span>` : ''}${it.sender ? `<span>${h(it.sender)}</span>` : ''}${it.kind === 'email' ? '<span class="tag mail">邮件</span>' : ''}${stus.map(s => `<span class="tag stu">${h(stuLabel(s))}</span>`).join('')}</div>
+      <div class="sub">${due ? `<span class="due ${over ? 'over' : ''}">${h(due)}</span>` : ''}${it.sender ? `<span>${h(it.sender)}</span>` : ''}${it.kind === 'email' ? '<span class="tag mail">邮件</span>' : ''}${rpTag}${stus.map(s => `<span class="tag stu">${h(stuLabel(s))}</span>`).join('')}</div>
       ${open && (it.action || it.detail) ? `<div class="det">${it.action ? '<b>要做：</b>' + h(it.action) + '\n' : ''}${h(it.detail || '')}</div>` : ''}
-      ${open ? `<div class="acts">${it.url ? `<a href="${h(it.url)}" target="_blank" rel="noopener">打开邮件</a>` : ''}${it.kind === 'task' ? '<button data-del>删除</button>' : '<button data-hide>不用管</button>'}</div>` : ''}
+      ${open ? `<div class="acts">${it.kind === 'email' ? '<button data-reply class="pri">回复</button>' : ''}${it.url ? `<a href="${h(it.url)}" target="_blank" rel="noopener">打开邮件</a>` : ''}${it.kind === 'task' ? '<button data-del>删除</button>' : '<button data-hide>不用管</button>'}</div>` : ''}
     </div></div>`;
 }
 
@@ -251,6 +256,7 @@ function bindCards() {
     const done = card.querySelector('[data-done]'); if (done) done.onclick = () => markDone(item, card);
     const del = card.querySelector('[data-del]'); if (del) del.onclick = () => removeTask(item, card);
     const hide = card.querySelector('[data-hide]'); if (hide) hide.onclick = () => hideItem(item, card);
+    const rep = card.querySelector('[data-reply]'); if (rep) rep.onclick = () => openReply(item);
     card.querySelectorAll('[data-score]').forEach(inp => {
       inp.onfocus = () => post({ type: 'hold', on: true });
       inp.onblur = () => post({ type: 'hold', on: false });
@@ -311,6 +317,134 @@ async function skipMakeup(mk, sid) {
   await setState('makeup_exempt', next); render();
   const s = stuById(sid);
   toast(`${s ? s.name : sid} 的${mk.item.name}不用补`, async () => { await setState('makeup_exempt', ex); render(); });
+}
+
+// ---------- 回复邮件：写要点 → 云端起草 → 她改好 → 确认两次 → 发出 ----------
+const SIGN = 'Lynn Ling\nChinese teacher';
+const QUICK = ['可以，没问题', '收到，谢谢', '我确认一下再回复你', '请来找我当面谈'];
+const isActive = c => c && (c.status === 'pending' || c.status === 'running');
+function replyState(itemId) {
+  const cs = S.cmds.filter(c => c.item_id === itemId).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const last = cs[cs.length - 1];
+  const draft = [...cs].reverse().find(c => c.kind === 'draft' && c.status === 'done');
+  if (!last) return { stage: 'write' };
+  if (isActive(last)) return { stage: last.kind === 'draft' ? 'drafting' : 'sending', cmd: last, draft };
+  if (last.kind === 'send' && last.status === 'done') return { stage: 'sent', cmd: last };
+  if (last.status === 'failed') {
+    return last.kind === 'send' && draft ? { stage: 'review', draft, error: last.result }
+      : { stage: 'write', error: last.result || '没成功', instruction: last.instruction };
+  }
+  return { stage: 'review', draft: last };
+}
+function draftsLink(item) {
+  let au = ''; try { au = new URL(item.url).searchParams.get('authuser') || ''; } catch (e) { /* 没有链接 */ }
+  return `https://mail.google.com/mail/${au ? '?authuser=' + encodeURIComponent(au) : 'u/0/'}#drafts`;
+}
+function openReply(item) {
+  ui.reply = { item, edit: null, instr: null, confirm: false };
+  renderReply();
+  const st = replyState(item.id);
+  if (st.cmd && isActive(st.cmd)) pollCmd(st.cmd.id, null);
+}
+function renderReply() {
+  const r = ui.reply; if (!r) return;
+  const it = r.item, st = replyState(it.id);
+  if (r.forceWrite && st.stage === 'review') st.stage = 'write';
+  const head = `<h4>回复：${h(it.title)}</h4><div class="hint">${h(it.sender || '')}${it.url ? ` · <a href="${h(it.url)}" target="_blank" rel="noopener">看原邮件</a>` : ''}</div>`;
+  const err = st.error ? `<div class="rp-err">上次没成功：${h(st.error)}</div>` : '';
+  let body = '';
+  if (st.stage === 'write') {
+    const prev = r.instr ?? st.instruction ?? '';
+    body = `${err}<div class="hint">要点用中文写就行。Claude 写成英文、带签名，先出草稿给你看，你确认了才发。</div>
+      <div class="chips">${QUICK.map(q => `<button data-q="${h(q)}">${h(q)}</button>`).join('')}</div>
+      <textarea id="rpIn" rows="4" placeholder="比如：可以，今天之内交就行">${h(prev)}</textarea>
+      <div class="row rp-btns"><button class="pri" id="rpGo">起草</button>${r.forceWrite ? '<button id="rpBack">回到草稿</button>' : ''}</div>`;
+  } else if (st.stage === 'drafting' || st.stage === 'sending') {
+    body = `<div class="rp-wait"><span class="spin"></span>${st.stage === 'drafting' ? '正在起草，一般 1–2 分钟。可以先关掉，好了卡片上会标「草稿好了」。' : '正在发送…'}</div>`;
+  } else if (st.stage === 'review') {
+    const d = st.draft;
+    const text = r.edit ?? d.draft_body ?? '';
+    body = `${err}<div class="rp-meta"><div><b>收件人</b>${h((d.draft_to || []).join(', ') || '—')}</div>${(d.draft_cc || []).length ? `<div><b>抄送</b>${h(d.draft_cc.join(', '))}</div>` : ''}<div><b>主题</b>${h(d.draft_subject || '')}</div></div>
+      <textarea id="rpBody" rows="10">${h(text)}</textarea>
+      <div class="row rp-btns"><button class="pri" id="rpSend">${r.confirm ? `再点一次：发给 ${h((d.draft_to || [])[0] || '')}` : '确认发送'}</button><button id="rpRedo">重写</button>
+        <a href="${h(draftsLink(it))}" target="_blank" rel="noopener">在 Gmail 里看草稿</a></div>
+      <div class="hint">可以直接在框里改，发出去的就是框里这段。</div>`;
+  } else {
+    body = `<div class="rp-wait">已发出 ✓</div>`;
+  }
+  sheet(`<section class="rp">${head}${body}</section>`);
+  const box = $('#sheet');
+  box.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { const t = $('#rpIn'); t.value = t.value ? t.value + '；' + b.dataset.q : b.dataset.q; t.focus(); });
+  if ($('#rpGo')) $('#rpGo').onclick = () => {
+    const t = $('#rpIn').value.trim(); if (!t) { toast('先写一句你想怎么回'); return; }
+    r.instr = t; r.forceWrite = false; r.edit = null; sendCmd(it, 'draft', t, null);
+  };
+  if ($('#rpBack')) $('#rpBack').onclick = () => { r.forceWrite = false; renderReply(); };
+  if ($('#rpRedo')) $('#rpRedo').onclick = () => { r.edit = $('#rpBody').value; r.forceWrite = true; r.confirm = false; renderReply(); };
+  if ($('#rpBody')) $('#rpBody').oninput = e => { r.edit = e.target.value; if (r.confirm) { r.confirm = false; $('#rpSend').textContent = '确认发送'; } };
+  if ($('#rpSend')) $('#rpSend').onclick = () => {
+    const text = $('#rpBody').value.trim(); if (!text) { toast('正文是空的'); return; }
+    if (!r.confirm) { r.edit = text; r.confirm = true; renderReply(); clearTimeout(r.ct); r.ct = setTimeout(() => { if (r.confirm) { r.confirm = false; if (ui.reply === r && $('#rpSend')) renderReply(); } }, 5000); return; }
+    r.confirm = false; sendCmd(it, 'send', text, st.draft.id);
+  };
+}
+const CMD_ERR = { busy: '上一条还在处理，等它好了再来', not_configured: '回复通道还没接上（要在 Supabase 跑一次设置）', no_draft: '草稿找不到了，重写一次', not_email: '这条不是邮件', empty: '先写点内容' };
+async function sendCmd(item, kind, text, parent) {
+  const local = { id: 'local-' + Date.now(), item_id: item.id, kind, status: 'pending', instruction: kind === 'draft' ? text : null, body: kind === 'send' ? text : null, parent_id: parent, created_at: new Date().toISOString() };
+  if (DEV) {   // 本地预览：假装云端干完了
+    S.cmds.push(local); renderReply(); render();
+    setTimeout(() => {
+      if (kind === 'draft') Object.assign(local, { status: 'done', draft_id: 'r-dev', draft_to: ['someone@xs.edu.ph'], draft_subject: 'Re: ' + item.title, draft_body: `Dear ${item.sender || 'Sir/Madam'},\n\n(Dev preview draft for: ${text})\n\nBest regards,\n${SIGN}` });
+      else { local.status = 'done'; S.items = S.items.filter(x => x.id !== item.id); }
+      if (ui.reply && ui.reply.item.id === item.id && !$('#sheet').hidden) renderReply();
+      render(); if (kind === 'send') { toast('已发出'); setTimeout(closeSheet, 1200); }
+    }, 2500);
+    return;
+  }
+  try {
+    const db = await sb();
+    const { data, error } = await db.rpc('desk_cmd_create', { p_item: item.id, p_kind: kind, p_text: text, p_parent: parent });
+    if (error) throw error;
+    if (!data.ok) { toast(CMD_ERR[data.reason] || data.reason); return; }
+    S.cmds.push({ ...local, id: data.id, request_id: data.request_id });
+    renderReply(); render();
+    pollCmd(data.id, data.request_id);
+  } catch (e) { toast('没发出去：' + (e.message || e)); }
+}
+const polling = new Set();
+async function pollCmd(id, rid, t0 = Date.now()) {
+  if (DEV || polling.has(id)) return;
+  polling.add(id);
+  const db = await sb();
+  let checked = !rid;
+  const step = async () => {
+    try {
+      // 先确认云端接住了请求；没接住就当场作废并说原因，不让它挂着
+      if (!checked && Date.now() - t0 > 4000) {
+        const { data } = await db.rpc('desk_run_check', { p_request_id: rid });
+        if (data && data.state === 'failed') {
+          const why = { 401: '口令失效了，要在 Routine 页面重新生成', 400: 'Routine 可能被暂停了', 429: '这一小时点太多次了' }[data.status] || `${data.status || ''} ${data.message || ''}`.trim();
+          await db.rpc('desk_cmd_cancel', { p_id: id, p_reason: '云端没接住：' + why });
+        }
+        if (data && data.state !== 'pending') checked = true;
+        if (Date.now() - t0 > 60000) checked = true;
+      }
+      const { data: rows } = await db.from('desk_commands').select('*').eq('id', id);
+      const c = rows && rows[0];
+      if (c) S.cmds = S.cmds.filter(x => x.id !== id).concat(c);
+      const showing = ui.reply && c && ui.reply.item.id === c.item_id && !$('#sheet').hidden;
+      if (c && isActive(c) && Date.now() - t0 < 12 * 60000) { setTimeout(step, 5000); return; }
+      polling.delete(id);
+      if (c && c.kind === 'send' && c.status === 'done') {
+        S.items = S.items.filter(x => x.id !== c.item_id);
+        toast('已发出'); if (showing) setTimeout(closeSheet, 1200);
+      } else if (c && c.kind === 'draft' && c.status === 'done' && !showing) toast('草稿好了，点卡片上的「回复」看');
+      else if (c && c.status === 'failed' && !showing) toast('回复没成功：' + (c.result || ''));
+      if (showing) renderReply();
+      if ($('#sheet').hidden || showing) render();
+    } catch (e) { polling.delete(id); console.error(e); }
+  };
+  setTimeout(step, 4000);
 }
 
 // ---------- 胶囊 ----------
