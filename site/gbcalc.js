@@ -5,7 +5,7 @@ export const LETTERS = ['A+', 'A', 'B+', 'B', 'C', 'D', 'F'];
 export const DEFAULT_POINTS = { 'A+': 97, A: 93, 'B+': 87, B: 83, C: 75, D: 63, F: 50 };
 export const PCT_LOWS = TT[100];                 // [95,88,81,74,67,60]：百分制 / 综评 / 总等级
 const HPS_LIST = Object.keys(TT).map(Number).sort((a, b) => b - a);
-const ORAL_LOWS = [6.5, 5.5, 4.5, 3.5, 2.5, 1.5]; // 口语考试：总分 ÷ 5 对照
+const ORAL_LOWS = [6.5, 5.5, 4.5, 3.5, 2.5, 1.65]; // 口语考试：总分 ÷ 5（不四舍五入）→ A+ 6.5–7，A 5.5–6.45，B+ 4.5–5.45，B 3.5–4.45，C 2.5–3.45，D 1.65–2.45，F 1.65 及以下
 
 const fromLows = (x, lows) => { const i = lows.findIndex(l => x >= l); return i < 0 ? 'F' : LETTERS[i]; };
 export const letterFromPct = p => fromLows(p, PCT_LOWS);
@@ -22,8 +22,11 @@ export function letterFromRaw(score, hps) {
   return fromLows(score, r.lows);
 }
 export const letterFromOral = raw => fromLows(raw / 5, ORAL_LOWS);
+// 10 年级口语：4 题 × 7 分 = 满分 28，总分 ÷ 4；F 线 1.85（其余档位同上）
+const ORAL4_LOWS = [6.5, 5.5, 4.5, 3.5, 2.5, 1.85];
+export const letterFromOral4 = raw => fromLows(raw / 4, ORAL4_LOWS);
 
-// 录入格 → 自动等级。item.mode: raw（有满分的卷子，查表）| pct（百分比）| oral | letter
+// 录入格 → 自动等级。item.mode: raw（有满分的卷子，查表）| pct（百分比）| oral（9 年级，5 题 ÷5）| oral4（10 年级，4 题 ÷4）| letter
 export function parseEntry(text) {
   const t = String(text ?? '').trim().toUpperCase().replace('＋', '+');
   if (!t) return null;
@@ -37,6 +40,7 @@ export function autoLetter(item, text) {
   if (e.letter) return e.letter;
   if (item.mode === 'pct') return letterFromPct(e.num);
   if (item.mode === 'oral') return letterFromOral(e.num);
+  if (item.mode === 'oral4') return letterFromOral4(e.num);
   return letterFromRaw(e.num, item.max);
 }
 // 手动调过的等级优先，永远不被自动值覆盖

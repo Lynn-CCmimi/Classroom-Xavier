@@ -10,7 +10,10 @@ eq(g.letterFromRaw(61,65),'A+'); eq(g.letterFromRaw(38,65),'F'); eq(g.letterFrom
 eq(g.letterFromRaw(19,27),'B'); eq(g.letterFromRaw(18,27),'C'); // 边界取高档
 eq(g.tableRow(32).hps,30);
 // 口语
-eq(g.letterFromOral(35),'A+'); eq(g.letterFromOral(32.5),'A+'); eq(g.letterFromOral(32),'A'); eq(g.letterFromOral(13),'C'); eq(g.letterFromOral(12),'D'); eq(g.letterFromOral(7),'F'); eq(g.letterFromOral(7.5),'D');
+eq(g.letterFromOral(35),'A+'); eq(g.letterFromOral(32.5),'A+'); eq(g.letterFromOral(32),'A'); eq(g.letterFromOral(13),'C'); eq(g.letterFromOral(12),'D'); eq(g.letterFromOral(7),'F'); eq(g.letterFromOral(8),'F'); eq(g.letterFromOral(8.25),'D'); eq(g.letterFromOral(9),'D'); eq(g.letterFromOral(7.5),'F');
+// 10 年级口语：4×7=28，÷4，F 线 1.85
+eq(g.letterFromOral4(28),'A+'); eq(g.letterFromOral4(26),'A+'); eq(g.letterFromOral4(25),'A'); eq(g.letterFromOral4(23),'A'); eq(g.letterFromOral4(22),'A'); eq(g.letterFromOral4(21),'B+'); eq(g.letterFromOral4(14),'B'); eq(g.letterFromOral4(11),'C'); eq(g.letterFromOral4(8),'D'); eq(g.letterFromOral4(7),'F'); eq(g.letterFromOral4(7.5),'D');
+eq(g.autoLetter({mode:'oral4',max:28},'23'),'A'); eq(g.autoLetter({mode:'oral',max:35},'23'),'B+');
 // 百分比
 eq(g.autoLetter({mode:'pct'},'93.65'),'A'); eq(g.autoLetter({mode:'pct'},'95'),'A+'); eq(g.autoLetter({mode:'raw',max:50},'A'),'A');
 // 手动调等级不被覆盖

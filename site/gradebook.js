@@ -2,7 +2,7 @@
 import * as C from './gbcalc.js';
 
 const TABS = [['overview', '总览'], ['entry', '录分'], ['dist', '分布'], ['behav', '表现'], ['settings', '设置']];
-const MODE_NAME = { raw: '有满分的卷子（查官方表）', pct: '百分比（如 Schoology）', oral: '口语考试（5 题 × 7 分）', letter: '直接填字母' };
+const MODE_NAME = { raw: '有满分的卷子（查官方表）', pct: '百分比（如 Schoology）', oral: '口语考试（5 题 × 7 分）', oral4: '口语考试（4 题 × 7 分，10 年级）', letter: '直接填字母' };
 const gb = { tab: localStorage.getItem('gb_tab') || 'overview', track: 'std', open: null };
 let X = null; // 当前渲染的 ctx
 
@@ -190,7 +190,7 @@ function editItem(cfg, it) {
   document.getElementById('eiMode').onchange = syncMode; document.getElementById('eiMax').oninput = syncMode; syncMode();
   document.getElementById('eiOk').onclick = async () => {
     const name = document.getElementById('eiName').value.trim(), mode = document.getElementById('eiMode').value;
-    const max = mode === 'oral' ? 35 : mode === 'pct' ? 100 : mode === 'letter' ? null : Number(document.getElementById('eiMax').value);
+    const max = mode === 'oral' ? 35 : mode === 'oral4' ? 28 : mode === 'pct' ? 100 : mode === 'letter' ? null : Number(document.getElementById('eiMax').value);
     if (!name) return X.toast('先写个名称');
     if (mode === 'raw' && !(max > 0)) return X.toast('满分要填一个正数');
     if (cfg.items.some(i => i.name === name && i !== it)) return X.toast('已经有同名的考核项了');
@@ -221,7 +221,7 @@ function distTab(body, cfg) {
   // 总等级（目前）
   const finals = stus.map(s => ({ s, l: result(s.id, cfg).final }));
   cards.push({ id: '__final', title: '总等级（目前）', sub: '各分类已录部分折算', by: Object.fromEntries(C.LETTERS.map(l => [l, finals.filter(x => x.l === l).map(x => x.s)])), none: finals.filter(x => !x.l).map(x => x.s) });
-  cfg.items.forEach(it => { const d = C.distribution(it, stus, sid => cellsOf(sid, cfg)); cards.push({ id: it.id, title: it.name, sub: `${itemLabel(cfg, it)} · ${it.mode === 'pct' ? '百分比' : it.mode === 'oral' ? '口语 /35' : it.mode === 'letter' ? '字母' : '满分 ' + it.max}`, ...d }); });
+  cfg.items.forEach(it => { const d = C.distribution(it, stus, sid => cellsOf(sid, cfg)); cards.push({ id: it.id, title: it.name, sub: `${itemLabel(cfg, it)} · ${it.mode === 'pct' ? '百分比' : it.mode === 'oral' ? '口语 /35' : it.mode === 'oral4' ? '口语 /28' : it.mode === 'letter' ? '字母' : '满分 ' + it.max}`, ...d }); });
   body.innerHTML = `<div class="gb-cards">${cards.map(c => {
     const n = C.LETTERS.reduce((a, l) => a + c.by[l].length, 0);
     const open = gb.open && gb.open.startsWith(c.id + ':') ? gb.open.split(':')[1] : null;
@@ -238,7 +238,7 @@ function distTab(body, cfg) {
 // 列：班级 / 学号 / 姓名 / 分数 / 满分
 function copyFailList(cfg, itemId) {
   const it = cfg.items.find(i => i.id === itemId);
-  const max = it.mode === 'oral' ? 35 : it.mode === 'pct' ? 100 : it.max;
+  const max = it.mode === 'oral' ? 35 : it.mode === 'oral4' ? 28 : it.mode === 'pct' ? 100 : it.max;
   const rows = [];
   X.students().forEach(s => {
     const cell = cellsOf(s.id, cfg)[it.id];
