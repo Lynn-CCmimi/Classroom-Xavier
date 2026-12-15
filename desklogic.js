@@ -51,7 +51,8 @@ export const QUADS = [
 ];
 export function quadrantOf(it, now = new Date()) {
   const due = it.due ? new Date(it.due) : null;
-  const horizon = it.kind === 'makeup' ? +now + 2 * DAY : +endOfDay(new Date(+now + DAY));
+  // 补考：没排日期的提前 2 天进「今天必须」；排了日期的（sched）到那天才进
+  const horizon = it.kind === 'makeup' ? (it.sched ? +endOfDay(now) : +now + 2 * DAY) : +endOfDay(new Date(+now + DAY));
   const short = (due && +due <= horizon) || (!due && it.level === 'red');
   const important = it.weight === 'high' || it.level === 'red' || it.level === 'orange' || it.kind === 'makeup';
   return important ? (short ? 'q1' : 'q2') : (short ? 'q3' : 'q4');
@@ -147,6 +148,25 @@ export function computeMakeups({ classes, students, exams, settings, term, exemp
         due: deadline ? endOfDay(new Date(deadline + 'T00:00:00')) : null, weight: 'high',
       });
     }
+  }
+  return out;
+}
+
+// 补考排了日期的人（desk_state.makeup_sched["学号|考核项"] = {date:'YYYY-MM-DD', time:'HH:MM'|null, note, cal_id}）
+// 单独成一条、挂在那天；没排的照旧按「班 · 考核项」一组。录了分就不在补考清单里了，安排自然不再显示。
+export function splitScheduled(makeups, sched = {}) {
+  const out = [];
+  for (const m of makeups) {
+    const rest = [];
+    for (const s of m.students) {
+      const x = sched[`${s.id}|${m.item.name}`];
+      const dm = x && /^(\d{4})-(\d{2})-(\d{2})$/.exec(x.date || '');
+      if (!dm) { rest.push(s); continue; }
+      const tm = /^(\d{1,2}):(\d{2})$/.exec(x.time || '');
+      const due = tm ? new Date(+dm[1], +dm[2] - 1, +dm[3], +tm[1], +tm[2]) : endOfDay(new Date(+dm[1], +dm[2] - 1, +dm[3]));
+      out.push({ ...m, id: `${m.id}:${s.id}`, students: [s], sched: x, due, title: `补考 · ${s.name} · ${m.className} ${m.item.name}` });
+    }
+    if (rest.length) out.push({ ...m, students: rest });
   }
   return out;
 }
