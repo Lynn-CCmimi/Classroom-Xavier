@@ -76,6 +76,10 @@ const stuById = id => S.students.find(s => s.id === id);
 const clsName = id => (S.classes.find(c => c.id === id) || {}).name || '';
 const stuLabel = s => s ? `${clsName(s.class_id)} ${s.num ?? ''} ${s.name}` : '';
 function exemptCfg() { return S.state.makeup_exempt || { students: [], items: [] }; }
+function currentMakeups(now = new Date()) {
+  const mk = S.state.makeup || {};
+  return L.computeMakeups({ classes: S.classes, students: S.students, exams: S.exams, settings: S.settings, term: term(), exempt: exemptCfg(), deadline: mk.deadline || null, now });
+}
 
 function buildItems(now = new Date()) {
   const out = [];
@@ -83,9 +87,7 @@ function buildItems(now = new Date()) {
     if (it.kind === 'meeting' || it.kind === 'article') continue;   // 会议进时间轴，每日拓展文章单独一栏
     out.push({ ...it, due: it.due_at, id: it.id });
   }
-  const mk = S.state.makeup || {};
-  L.computeMakeups({ classes: S.classes, students: S.students, exams: S.exams, settings: S.settings, term: term(), exempt: exemptCfg(), deadline: mk.deadline || null, now })
-    .forEach(m => out.push(m));
+  L.splitScheduled(currentMakeups(now), S.state.makeup_sched || {}).forEach(m => out.push(m));
   const quads = { q1: [], q2: [], q3: [], q4: [] };
   out.forEach(it => quads[L.quadrantOf(it, now)].push(it));
   Object.keys(quads).forEach(k => { quads[k] = L.sortItems(quads[k]); });
@@ -161,11 +163,14 @@ function cardHtml(it, now) {
       return `<div class="mkrow"><span class="nm">${s.num ?? ''} ${h(s.name)}</span>
         ${mail ? `<a href="${h(mail.url || '#')}" target="_blank" rel="noopener" title="${h(mail.title)}">✉</a>` : ''}
         <input data-score="${h(s.id)}" placeholder="${it.item.mode === 'letter' ? 'A+…F' : it.item.max ? '/' + it.item.max : '分数'}" inputmode="decimal">
-        <button data-skip="${h(s.id)}" title="这个人这一项不用补">不补</button></div>`;
+        ${it.sched ? `<button data-unsched="${h(s.id)}" title="不按这天补了（日历里那条也删掉）">取消日期</button>` : `<button data-skip="${h(s.id)}" title="这个人这一项不用补">不补</button>`}</div>`;
     }).join('');
+    const x = it.sched;
+    const sub = x ? `<span class="due ${over ? 'over' : ''}">${h(L.dueLabel(it.due, now))}${x.note ? ' · ' + h(x.note) : ''}</span>${x.cal_id ? '<span class="tag cal">已进日历</span>' : ''}${dl ? `<span>登分截止 ${h(L.dueLabel(L.endOfDay(new Date(dl + 'T00:00:00')), now))}</span>` : ''}`
+      : `<span>${it.students.length} 人没考</span>${dl ? `<span class="due ${over ? 'over' : ''}">登分截止 ${h(L.dueLabel(it.due, now))}</span>` : '<span>登分截止日未知</span>'}`;
     return `<div class="card" data-id="${h(it.id)}"><div class="body" data-toggle>
       <div class="tt">${h(it.title)}</div>
-      <div class="sub"><span>${it.students.length} 人没考</span>${dl ? `<span class="due ${over ? 'over' : ''}">登分截止 ${h(L.dueLabel(it.due, now))}</span>` : '<span>登分截止日未知</span>'}</div>
+      <div class="sub">${sub}</div>
       ${open ? `<div class="mk">${rows}</div>` : ''}</div></div>`;
   }
   const stus = (it.student_ids || []).map(stuById).filter(Boolean);
@@ -216,6 +221,7 @@ function render({ fly = false } = {}) {
     sec.querySelector('.list').innerHTML = list.length ? list.map(it => cardHtml(it, now)).join('') : `<div class="empty">${q === 'q1' ? '今天没有非做不可的 ✓' : '空'}</div>`;
     list.forEach(it => seenNow.add(it.id));
   }
+  S.items.forEach(it => { if (it.kind === 'article') seenNow.add(it.id); });   // 文章卡不进格子，但也不该每次重画都「冒出来」一下
   ui.lastRender = seenNow;
   bindCards();
   // 按钮钉在两排格子之间的缝上（两排高度不一样时，网格正中不是缝）
@@ -228,6 +234,7 @@ function render({ fly = false } = {}) {
   if (fly) flyIn(cards);
   else if (before.size) cards.filter(c => !before.has(c.dataset.id)).forEach(c => c.classList.add('fresh'));
   updatePill(quads, now);
+  renderAskBar();
 }
 
 // 从中间按钮飞进各自的格子
@@ -265,6 +272,7 @@ function bindCards() {
       inp.onkeydown = e => { if (e.key === 'Enter') saveScore(item, inp.dataset.score, inp.value, inp); };
     });
     card.querySelectorAll('[data-skip]').forEach(b => b.onclick = () => skipMakeup(item, b.dataset.skip));
+    card.querySelectorAll('[data-unsched]').forEach(b => b.onclick = () => unschedule(item, b.dataset.unsched));
   });
 }
 
@@ -414,6 +422,15 @@ async function sendCmd(item, kind, text, parent) {
   } catch (e) { toast('没发出去：' + (e.message || e)); }
 }
 const polling = new Set();
+// 先确认云端接住了请求；没接住就当场作废并说原因，不让它挂着。返回 true = 不用再查了
+async function receiveCheck(db, id, rid, t0) {
+  const { data } = await db.rpc('desk_run_check', { p_request_id: rid });
+  if (data && data.state === 'failed') {
+    const why = { 401: '口令失效了，要在 Routine 页面重新生成', 400: 'Routine 可能被暂停了', 403: '云端用不了（订阅到期？）', 429: '这一小时点太多次了' }[data.status] || `${data.status || ''} ${data.message || ''}`.trim();
+    await db.rpc('desk_cmd_cancel', { p_id: id, p_reason: '云端没接住：' + why });
+  }
+  return !!(data && data.state !== 'pending') || Date.now() - t0 > 60000;
+}
 async function pollCmd(id, rid, t0 = Date.now()) {
   if (DEV || polling.has(id)) return;
   polling.add(id);
@@ -422,15 +439,7 @@ async function pollCmd(id, rid, t0 = Date.now()) {
   const step = async () => {
     try {
       // 先确认云端接住了请求；没接住就当场作废并说原因，不让它挂着
-      if (!checked && Date.now() - t0 > 4000) {
-        const { data } = await db.rpc('desk_run_check', { p_request_id: rid });
-        if (data && data.state === 'failed') {
-          const why = { 401: '口令失效了，要在 Routine 页面重新生成', 400: 'Routine 可能被暂停了', 429: '这一小时点太多次了' }[data.status] || `${data.status || ''} ${data.message || ''}`.trim();
-          await db.rpc('desk_cmd_cancel', { p_id: id, p_reason: '云端没接住：' + why });
-        }
-        if (data && data.state !== 'pending') checked = true;
-        if (Date.now() - t0 > 60000) checked = true;
-      }
+      if (!checked && Date.now() - t0 > 4000) checked = await receiveCheck(db, id, rid, t0);
       const { data: rows } = await db.from('desk_commands').select('*').eq('id', id);
       const c = rows && rows[0];
       if (c) S.cmds = S.cmds.filter(x => x.id !== id).concat(c);
@@ -447,6 +456,237 @@ async function pollCmd(id, rid, t0 = Date.now()) {
     } catch (e) { polling.delete(id); console.error(e); }
   };
   setTimeout(step, 4000);
+}
+
+// ---------- 指令框「交给 Claude」 ----------
+// 她写一句话 → 云端只读（翻邮件、对名单），回一个「打算怎么做」的清单 → 她勾选、确认 → 面板自己写待办 / 补考日期；
+// 要动 Google 日历的部分再交给云端（apply）。确认之前什么都不改。
+const ASK_ERR = { ...CMD_ERR, busy: 'Claude 还在处理上一条，等它好了再来', not_configured: '指令通道还没接上（要在 Supabase 跑一次设置）' };
+const lastOf = kind => S.cmds.filter(c => c.kind === kind).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at))).pop();
+const askSeen = id => (S.state.ask_seen_ids || []).includes(id);
+const markAskSeen = id => setState('ask_seen_ids', [id, ...(S.state.ask_seen_ids || []).filter(x => x !== id)].slice(0, 20));
+const clip = (t, n) => { t = String(t || ''); return t.length > n ? t.slice(0, n) + '…' : t; };
+const reHM = /^(\d{1,2}):(\d{2})$/;
+const normHM = t => { const m = reHM.exec(t || ''); return m && +m[1] < 24 && +m[2] < 60 ? `${m[1].padStart(2, '0')}:${m[2]}` : null; };
+const dayText = (date, time) => { const d = new Date(date + 'T00:00:00'); return `${d.getMonth() + 1}/${d.getDate()} 周${WD[d.getDay()]}${time ? ' ' + time : ''}`; };
+
+// 交给云端的上下文：现在的补考名单（含已排的日期）、面板上的待办，和「现在几点」
+function askContext(now = new Date()) {
+  const sched = S.state.makeup_sched || {};
+  const makeups = [];
+  currentMakeups(now).forEach(m => m.students.forEach(s => {
+    const key = `${s.id}|${m.item.name}`;
+    makeups.push({ key, name: s.name, eng_name: s.eng_name || '', class: m.className, num: s.num ?? null, item: m.item.name, scheduled: sched[key] || null });
+  }));
+  const items = S.items.filter(x => (x.kind === 'task' || x.kind === 'email') && !x.done).slice(0, 80)
+    .map(x => ({ id: x.id, kind: x.kind, title: x.title, due: x.due_at || null, sender: x.sender || null }));
+  const off = -now.getTimezoneOffset(), p2 = n => String(Math.floor(Math.abs(n))).padStart(2, '0');
+  return { now: `${L.ymd(now)}T${hm(now)}${off >= 0 ? '+' : '-'}${p2(off / 60)}:${p2(off % 60)}`, weekday: '周' + WD[now.getDay()], grade_deadline: (S.state.makeup || {}).deadline || null, makeups, items };
+}
+
+// 云端回来的清单 → 能显示、能勾的行；对不上现在面板的（人已经录了分、待办已经没了、类型不认识）标出来不让勾
+function planRows(c) {
+  const known = new Map(((c.context || {}).makeups || []).map(m => [m.key, m]));
+  const live = new Set(currentMakeups().flatMap(m => m.students.map(s => `${s.id}|${m.item.name}`)));
+  return (Array.isArray(c.plan) ? c.plan : []).map((a, i) => {
+    a = a || {}; let text = '', bad = '';
+    if (a.type === 'makeup_date') {
+      const m = known.get(a.key); const okDate = /^\d{4}-\d{2}-\d{2}$/.test(a.date || '') && !isNaN(new Date(a.date + 'T00:00:00'));
+      text = `补考 · ${m ? m.name : a.student || '?'} · ${m ? m.class + ' ' + m.item : a.item || ''} → ${okDate ? dayText(a.date, normHM(a.time)) : '日期看不懂'}${a.note ? ' · ' + a.note : ''}`;
+      if (!m || !live.has(a.key)) bad = '已经不在补考名单里（可能录过分了）';
+      else if (!okDate) bad = '日期看不懂';
+    } else if (a.type === 'todo') {
+      const due = a.due && !isNaN(new Date(a.due)) ? new Date(a.due) : null;
+      text = `加待办：${a.title || ''}${due ? '（' + L.dueLabel(due) + '）' : ''}${a.weight === 'high' ? ' · 重要' : ''}`;
+      if (!String(a.title || '').trim()) bad = '内容是空的';
+    } else if (a.type === 'done') {
+      const it = S.items.find(x => x.id === a.item_id);
+      text = `标完成：${it ? it.title : a.title || '?'}`;
+      if (!it) bad = '这条已经不在面板上';
+    } else { text = a.summary || a.title || String(a.type || '?'); bad = '面板还做不了这种'; }
+    return { i, a, text, why: a.evidence || '', src: a.source, bad };
+  });
+}
+
+function askState() {
+  const ask = lastOf('ask'), ap = lastOf('apply');
+  if (ap && isActive(ap)) return { stage: 'applying', cmd: ap };
+  if (ask && isActive(ask)) return { stage: 'thinking', cmd: ask };
+  if (ap && ap.status === 'failed' && !askSeen(ap.id) && (!ask || String(ap.created_at) > String(ask.created_at))) return { stage: 'apfail', cmd: ap };
+  if (!ask || askSeen(ask.id)) return { stage: 'idle', cmd: ask };
+  if (ask.status === 'failed') return { stage: 'failed', cmd: ask };
+  return { stage: planRows(ask).length ? 'plan' : 'answer', cmd: ask };
+}
+
+function renderAskBar() {
+  const bar = $('#askBar'); if (!bar) return;
+  const st = askState(), c = st.cmd;
+  const q = c && c.kind === 'ask' ? `「${h(clip(c.instruction, 22))}」` : '';
+  const n = st.stage === 'plan' ? planRows(c).filter(r => !r.bad).length : 0;
+  const html = {
+    thinking: `<span class="spin"></span><span>Claude 在处理${q}…</span>`,
+    applying: `<span class="spin"></span><span>正在写进 Google 日历…</span>`,
+    plan: `<span class="dot"></span><span>Claude 想好了${q}${n ? `：${n} 项等你确认` : ''}</span><b>看看</b>`,
+    answer: `<span class="dot"></span><span>Claude 回复了${q}</span><b>看看</b>`,
+    failed: `<span class="dot err"></span><span>没办成${q}</span><b>看看</b>`,
+    apfail: `<span class="dot err"></span><span>日历没写成</span><b>看看</b>`,
+  }[st.stage];
+  bar.hidden = !html; bar.innerHTML = html || '';
+  document.body.classList.toggle('asking', !!html);   // 手机上底栏变高，猫猫按钮跟着往上挪
+  bar.onclick = html ? openAsk : null;
+  if (c && isActive(c) && !polling.has(c.id)) pollAsk(c.id, null);
+}
+
+function openAsk() { ui.askSel = null; renderAsk(); }
+function renderAsk() {
+  const st = askState(), c = st.cmd;
+  const quote = c && c.kind === 'ask' && c.instruction ? `<div class="ask-q">${h(c.instruction)}</div>` : '';
+  let body = '';
+  if (st.stage === 'thinking') body = `${quote}<div class="rp-wait"><span class="spin"></span>Claude 在翻邮件、对名单，一般 1–2 分钟。可以先关掉，好了底下会提示。</div>`;
+  else if (st.stage === 'applying') body = `<div class="rp-wait"><span class="spin"></span>正在写进 Google 日历…</div>`;
+  else if (st.stage === 'plan' || st.stage === 'answer') {
+    const rows = planRows(c);
+    if (!ui.askSel) ui.askSel = new Set(rows.filter(r => !r.bad).map(r => r.i));
+    const ans = c.result ? `<div class="ask-a">${h(c.result)}</div>` : '';
+    body = !rows.length ? `${quote}${ans}<div class="row rp-btns"><button class="pri" id="askNo">好的</button></div>`
+      : `${quote}${ans}<div class="plan">${rows.map(r => `<label class="pl${r.bad ? ' bad' : ''}"><input type="checkbox" data-pi="${r.i}" ${r.bad ? 'disabled' : ui.askSel.has(r.i) ? 'checked' : ''}><span><b>${h(r.text)}</b>${r.bad ? `<em>${h(r.bad)}</em>` : ''}${r.why ? `<small>${r.src === 'email' ? '邮件：' : r.src === 'lynn' ? '你说的：' : ''}${h(r.why)}</small>` : ''}</span></label>`).join('')}</div>
+        ${rows.some(r => r.a.type === 'makeup_date') ? '<div class="hint">补考日期确认后写进面板，同时在你的 Google 日历上建一条（不邀请任何人）。</div>' : ''}
+        <div class="row rp-btns"><button class="pri" id="askOk">确认 ${ui.askSel.size} 项</button><button id="askNo">算了</button></div>`;
+  } else if (st.stage === 'failed') body = `${quote}<div class="rp-err">没办成：${h(c.result || '原因不明')}</div><div class="row rp-btns"><button class="pri" id="askRetry">改一下再问</button><button id="askNo">算了</button></div>`;
+  else if (st.stage === 'apfail') body = `<div class="rp-err">日历没写成：${h(c.result || '原因不明')}</div><div class="hint">面板上的补考日期已经排好了，只是日历里没有。想补的话，再交给 Claude 一句「把排好的补考写进日历」。</div><div class="row rp-btns"><button class="pri" id="askNo">知道了</button></div>`;
+  else body = `<div class="hint">在底下的框里写一句要做的事，点「交给 Claude」。比如：把最近要补考的人排上日期。</div>`;
+  sheet(`<section class="rp ask"><h4>交给 Claude</h4>${body}</section>`);
+  const box = $('#sheet');
+  box.querySelectorAll('[data-pi]').forEach(cb => cb.onchange = () => {
+    cb.checked ? ui.askSel.add(+cb.dataset.pi) : ui.askSel.delete(+cb.dataset.pi);
+    $('#askOk').textContent = `确认 ${ui.askSel.size} 项`;
+  });
+  if ($('#askOk')) $('#askOk').onclick = () => {
+    const rows = planRows(c).filter(r => !r.bad && ui.askSel.has(r.i));
+    if (!rows.length) { toast('一项都没勾'); return; }
+    applyPlan(c, rows);
+  };
+  if ($('#askNo')) $('#askNo').onclick = async () => { closeSheet(); if (c) await markAskSeen(c.id); render(); };
+  if ($('#askRetry')) $('#askRetry').onclick = async () => { closeSheet(); await markAskSeen(c.id); render(); const inp = $('#addInput'); inp.value = c.instruction || ''; inp.focus(); };
+}
+
+async function applyPlan(c, rows) {
+  const sched = { ...(S.state.makeup_sched || {}) };
+  const ctxM = new Map(((c.context || {}).makeups || []).map(m => [m.key, m]));
+  const calendar = []; let nT = 0, nD = 0, nM = 0;
+  try {
+    for (const { a } of rows) {
+      if (a.type === 'todo') {
+        const due = a.due && !isNaN(new Date(a.due)) ? new Date(a.due) : null;
+        const row = { id: crypto.randomUUID(), kind: 'task', title: String(a.title).trim().slice(0, 200), weight: a.weight === 'high' ? 'high' : 'normal', due_at: due ? due.toISOString() : null, created_at: new Date().toISOString() };
+        await write(db => db.from('desk_items').insert({ ...row, done: false, hidden: false }));
+        S.items.push(row); nT++;
+      } else if (a.type === 'done') {
+        const at = new Date().toISOString();
+        await write(db => db.from('desk_items').update({ done: true, done_at: at, updated_at: at }).eq('id', a.item_id));
+        S.items = S.items.filter(x => x.id !== a.item_id); nD++;
+      } else if (a.type === 'makeup_date') {
+        const m = ctxM.get(a.key), prev = sched[a.key] || {}, time = normHM(a.time);
+        const note = String(a.note || '').slice(0, 40);
+        sched[a.key] = { date: a.date, time, note, source: a.source === 'email' ? 'email' : 'lynn', cal_id: prev.cal_id || null, set_at: new Date().toISOString() };
+        calendar.push({ key: a.key, op: prev.cal_id ? 'update' : 'create', cal_id: prev.cal_id || null, title: `补考 · ${m.name}（${m.class} ${m.item}）`, date: a.date, time, note });
+        nM++;
+      }
+    }
+    if (nM) await setState('makeup_sched', sched);
+  } catch (e) { render(); return; }   // write 已经提示了「没存上」
+  await markAskSeen(c.id);
+  closeSheet(); render();
+  const parts = [nM && `排好 ${nM} 人补考`, nT && `加了 ${nT} 条待办`, nD && `标完成 ${nD} 条`].filter(Boolean).join('，') || '没有改动';
+  if (calendar.length) { toast(parts + '，正在写进日历'); await sendApply(calendar, c.id); }
+  else toast(parts);
+}
+
+async function sendAsk(text) {
+  const ctx = askContext();
+  const local = { id: 'local-' + Date.now(), kind: 'ask', status: 'pending', instruction: text, context: ctx, created_at: new Date().toISOString() };
+  if (DEV) {   // 本地预览：假装云端想好了
+    S.cmds.push(local); render();
+    setTimeout(() => {
+      const m = ctx.makeups[0], d2 = L.ymd(new Date(Date.now() + 2 * 86400000));
+      Object.assign(local, { status: 'done', result: `在邮件里找到 ${m ? 1 : 0} 人的约定；其余的没找到，没排。`, plan: [
+        m && { type: 'makeup_date', key: m.key, date: d2, time: '12:10', note: '午休', source: 'email', evidence: `${m.name} 12/15 回信：Wednesday lunch works` },
+        ctx.makeups[1] && { type: 'makeup_date', key: ctx.makeups[1].key, date: L.ymd(new Date()), note: '放学后', source: 'lynn', evidence: '指令里说今天放学后' },
+        { type: 'todo', title: '打印补考卷', due: L.endOfDay(new Date(Date.now() + 86400000)).toISOString(), weight: 'normal', source: 'lynn' },
+        { type: 'makeup_date', key: 'ghost|X', student: '已录分的人', item: '听写2', date: d2 },
+      ].filter(Boolean) });
+      if ($('#sheet .ask') && !$('#sheet').hidden) renderAsk(); else toast('Claude 想好了', openAsk, '看看');
+      render();
+    }, 2500);
+    return true;
+  }
+  try {
+    const db = await sb();
+    const { data, error } = await db.rpc('desk_cmd_ask', { p_kind: 'ask', p_text: text, p_context: ctx });
+    if (error) throw error;
+    if (!data.ok) { toast(ASK_ERR[data.reason] || data.reason); return false; }
+    S.cmds.push({ ...local, id: data.id, request_id: data.request_id });
+    render(); pollAsk(data.id, data.request_id);
+    return true;
+  } catch (e) { toast('没发出去：' + (e.message || e)); return false; }
+}
+
+async function sendApply(calendar, parent) {
+  if (DEV) {
+    const local = { id: 'local-ap' + Date.now(), kind: 'apply', status: 'running', parent_id: parent, created_at: new Date().toISOString() };
+    S.cmds.push(local); render();
+    setTimeout(() => {
+      const sc = { ...(S.state.makeup_sched || {}) };
+      calendar.forEach(x => { if (sc[x.key]) sc[x.key] = { ...sc[x.key], cal_id: x.op === 'delete' ? null : 'dev-ev-' + x.key }; });
+      S.state.makeup_sched = sc; local.status = 'done'; render(); toast(calendar[0].op === 'delete' ? '日历里那条删掉了' : '已写进日历');
+    }, 2000);
+    return;
+  }
+  try {
+    const db = await sb();
+    const { data, error } = await db.rpc('desk_cmd_ask', { p_kind: 'apply', p_text: '日历：' + calendar.map(x => `${x.op} ${x.title}`).join('；'), p_context: { calendar }, p_parent: parent });
+    if (error) throw error;
+    if (!data.ok) { toast('日历没动：' + (ASK_ERR[data.reason] || data.reason)); return; }
+    S.cmds.push({ id: data.id, kind: 'apply', status: 'pending', parent_id: parent, created_at: new Date().toISOString() });
+    render(); pollAsk(data.id, data.request_id);
+  } catch (e) { toast('日历没动：' + (e.message || e)); }
+}
+
+async function pollAsk(id, rid, t0 = Date.now()) {
+  if (DEV || polling.has(id)) return;
+  polling.add(id);
+  const db = await sb();
+  let checked = !rid;
+  const step = async () => {
+    try {
+      if (!checked && Date.now() - t0 > 4000) checked = await receiveCheck(db, id, rid, t0);
+      const { data: rows } = await db.from('desk_commands').select('*').eq('id', id);
+      const c = rows && rows[0];
+      if (c) S.cmds = S.cmds.filter(x => x.id !== id).concat(c);
+      if (c && isActive(c) && Date.now() - t0 < 12 * 60000) { setTimeout(step, 5000); return; }
+      polling.delete(id);
+      const showing = !!$('#sheet .ask') && !$('#sheet').hidden;
+      if (c && c.kind === 'apply') {
+        await loadDesk();   // 日历事件 id 回填在 desk_state 里
+        if (c.status === 'done') toast(c.result || '日历写好了');
+      } else if (c && !showing) {
+        c.status === 'failed' ? toast('没办成：' + clip(c.result, 40), openAsk, '看看') : toast('Claude 想好了', openAsk, '看看');
+      }
+      if (showing) renderAsk();
+      if ($('#sheet').hidden || showing) render();
+    } catch (e) { polling.delete(id); console.error(e); }
+  };
+  setTimeout(step, 4000);
+}
+
+async function unschedule(mk, sid) {
+  const key = `${sid}|${mk.item.name}`;
+  const prev = S.state.makeup_sched || {}, x = prev[key]; if (!x) return;
+  const next = { ...prev }; delete next[key];
+  await setState('makeup_sched', next); render();
+  const s = stuById(sid), who = s ? s.name : sid;
+  if (x.cal_id) { toast(`${who} 的补考日期取消了，正在删日历里那条`); await sendApply([{ key, op: 'delete', cal_id: x.cal_id, title: `补考 · ${who}（${mk.className} ${mk.item.name}）` }], null); }
+  else toast(`${who} 的补考日期取消了`, async () => { await setState('makeup_sched', prev); render(); });
 }
 
 // ---------- 胶囊 ----------
@@ -553,6 +793,13 @@ $('#addForm').onsubmit = async e => {
   toast(p.due ? `已加，截止 ${L.dueLabel(p.due)}` : '已加（没写日期，放进「慢慢来」）');
   await write(db => db.from('desk_items').insert({ ...row, done: false, hidden: false }));
 };
+$('#askBtn').onclick = async () => {
+  const inp = $('#addInput'); const text = inp.value.trim();
+  if (!text) { toast('先在框里写一句要 Claude 做什么'); inp.focus(); return; }
+  const b = $('#askBtn'); b.disabled = true;
+  if (await sendAsk(text)) { inp.value = ''; inp.blur(); }
+  b.disabled = false;
+};
 $('#addInput').onfocus = () => post({ type: 'hold', on: true });
 $('#addInput').onblur = () => post({ type: 'hold', on: false });
 
@@ -609,9 +856,9 @@ function sheet(html) {
 function closeSheet() { $('#sheet').hidden = true; post({ type: 'hold', on: false }); }
 
 let toastTimer = null;
-function toast(msg, undo) {
+function toast(msg, undo, label = '撤销') {
   const t = $('#toast'); clearTimeout(toastTimer);
-  t.innerHTML = `<span>${h(msg)}</span>${undo ? '<button id="undoBtn">撤销</button>' : ''}`; t.hidden = false;
+  t.innerHTML = `<span>${h(msg)}</span>${undo ? `<button id="undoBtn">${h(label)}</button>` : ''}`; t.hidden = false;
   if (undo) $('#undoBtn').onclick = () => { t.hidden = true; undo(); };
   toastTimer = setTimeout(() => { t.hidden = true; }, undo ? 6000 : 3500);
 }

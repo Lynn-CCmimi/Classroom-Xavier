@@ -52,6 +52,18 @@ eq('单项不补', mk3.map(x => x.item.name), ['听写1']);
 eq('截止已过不显示', L.computeMakeups({ classes: [{ id: 'A', name: '10A' }], students, exams, settings, term: 'Q2', now, deadline: '2026-12-01' }).length, 0);
 eq('截止当天还显示', L.computeMakeups({ classes: [{ id: 'A', name: '10A' }], students, exams, settings, term: 'Q2', now, deadline: '2026-12-02' }).length, 2);
 
+// 排了日期的补考单独成一条
+{
+  const sp = L.splitScheduled(mk, { 'A_5|听写1': { date: '2026-12-04', time: '12:10', note: '午休' }, 'A_5|写作': { date: '2026-12-02' }, 'A_4|听写1': { date: 'bad' } });
+  const one = sp.find(x => x.sched && x.item.name === '听写1');
+  eq('split: 单人一条', one && [one.students.map(s => s.id), L.ymd(one.due), one.due.getHours(), one.id], [['A_5'], '2026-12-04', 12, mk.find(x => x.item.name === '听写1').id + ':A_5']);
+  eq('split: 其余仍成组', sp.filter(x => !x.sched).map(x => [x.item.name, x.students.map(s => s.id)]), mk.map(x => [x.item.name, x.students.map(s => s.id).filter(id => id !== 'A_5')]).filter(x => x[1].length));
+  eq('split: 后天的排期在 q2', Q(one), 'q2');
+  eq('split: 当天无时间 → q1、23:59', [Q(sp.find(x => x.sched && x.item.name === '写作')), sp.find(x => x.sched && x.item.name === '写作').due.getHours()], ['q1', 23]);
+  eq('split: 没排的补考 2 天内仍进 q1', Q({ kind: 'makeup', weight: 'high', due: new Date(2026, 11, 4, 9, 0) }), 'q1');
+  eq('split: 无安排原样', L.splitScheduled(mk, {}).length, mk.length);
+}
+
 eq('initialExempt', L.initialExempt({
   classes: [], settings: { tucked_classes: ['O'], gb_track: { O_1: 'xce' } },
   students: [{ id: 'O_1', class_id: 'O', eng_name: 'AA' }, { id: 'O_2', class_id: 'O', eng_name: 'Bb, C' }, { id: 'O_3', class_id: 'O', eng_name: 'DD' }, { id: 'X_1', class_id: 'X', eng_name: 'BB C' }],
