@@ -64,6 +64,17 @@ eq('截止当天还显示', L.computeMakeups({ classes: [{ id: 'A', name: '10A' 
   eq('split: 无安排原样', L.splitScheduled(mk, {}).length, mk.length);
 }
 
+{ // 邮件约了、成绩簿里还没有的补考（以邮件为准）
+  const st = [{ id: 'J_1', class_id: 'J', name: '杜金荣', active: true }, { id: 'J_2', class_id: 'J', name: '乙', active: true }];
+  const base = { students: st, classes: [{ id: 'J', name: '9E' }], term: 'Q2', settings: { gb_config: { 'J|Q2': { items: [{ id: 'a', name: '口语', mode: 'letter' }] } } } };
+  const sched = { 'J_1|MT': { date: '2026-12-16', note: '午休' }, 'J_2|口语': { date: '2026-12-17' }, 'J_1|口语': { date: '2026-12-18' }, 'Z_9|MT': { date: '2026-12-16' } };
+  const ex = L.extraScheduled({ ...base, sched, shown: new Set(['J_1|口语']), exams: [] });
+  eq('extra: 只出清单外的、认得的人', ex.map(x => x.title).sort(), ['补考 · 乙 · 9E 口语', '补考 · 杜金荣 · 9E MT']);
+  eq('extra: 成绩簿没有这项 → missing', ex.find(x => x.item.name === 'MT').item.missing, true);
+  eq('extra: 成绩簿有这项 → 正常录分', !!ex.find(x => x.item.name === '口语').item.missing, false);
+  eq('extra: 录了分就不再出', L.extraScheduled({ ...base, sched, shown: new Set(['J_1|口语']), exams: [{ student_id: 'J_1', term: 'Q2', name: 'MT', raw: '80' }] }).length, 1);
+}
+
 eq('initialExempt', L.initialExempt({
   classes: [], settings: { tucked_classes: ['O'], gb_track: { O_1: 'xce' } },
   students: [{ id: 'O_1', class_id: 'O', eng_name: 'AA' }, { id: 'O_2', class_id: 'O', eng_name: 'Bb, C' }, { id: 'O_3', class_id: 'O', eng_name: 'DD' }, { id: 'X_1', class_id: 'X', eng_name: 'BB C' }],

@@ -158,6 +158,8 @@ body:not(.capsule) .pillwrap, body.capsule[data-view="panel"] .pillwrap { displa
 .mkrow input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-bg); }
 .mkrow button, .mkrow a { font-size: 11px; border: none; background: transparent; color: var(--mute); padding: 2px 4px; text-decoration: none; }
 .mkrow button:hover { color: var(--ink); }
+.mkrow button.mkdone { color: var(--accent, #6a8caf); border: 1px solid currentColor; border-radius: 6px; padding: 1px 8px; opacity: .8; }
+.mkrow button.mkdone:hover { opacity: 1; }
 
 /* 中间的猫猫头按钮：深色玻璃芯 + 一圈细光环；忙的时候光环变虚线转圈 */
 .run {

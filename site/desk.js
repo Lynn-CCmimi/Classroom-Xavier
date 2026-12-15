@@ -87,7 +87,11 @@ function buildItems(now = new Date()) {
     if (it.kind === 'meeting' || it.kind === 'article') continue;   // 会议进时间轴，每日拓展文章单独一栏
     out.push({ ...it, due: it.due_at, id: it.id });
   }
-  L.splitScheduled(currentMakeups(now), S.state.makeup_sched || {}).forEach(m => out.push(m));
+  const mks = currentMakeups(now), sched = S.state.makeup_sched || {};
+  L.splitScheduled(mks, sched).forEach(m => out.push(m));
+  // 邮件里约了、成绩簿里还看不到的（以邮件为准）
+  const shown = new Set(mks.flatMap(m => m.students.map(s => `${s.id}|${m.item.name}`)));
+  L.extraScheduled({ sched, shown, students: S.students, classes: S.classes, exams: S.exams, settings: S.settings, term: term() }).forEach(m => out.push(m));
   const quads = { q1: [], q2: [], q3: [], q4: [] };
   out.forEach(it => quads[L.quadrantOf(it, now)].push(it));
   Object.keys(quads).forEach(k => { quads[k] = L.sortItems(quads[k]); });
@@ -162,11 +166,11 @@ function cardHtml(it, now) {
       const mail = mails.find(x => x.student_ids.includes(s.id));
       return `<div class="mkrow"><span class="nm">${s.num ?? ''} ${h(s.name)}</span>
         ${mail ? `<a href="${h(mail.url || '#')}" target="_blank" rel="noopener" title="${h(mail.title)}">✉</a>` : ''}
-        <input data-score="${h(s.id)}" placeholder="${it.item.mode === 'letter' ? 'A+…F' : it.item.max ? '/' + it.item.max : '分数'}" inputmode="decimal">
+        ${it.item.missing ? `<button data-mkdone="${h(s.id)}" class="mkdone" title="成绩簿里还没有这一项；补完了点这里，日历里那条留着">补完了</button>` : `<input data-score="${h(s.id)}" placeholder="${it.item.mode === 'letter' ? 'A+…F' : it.item.max ? '/' + it.item.max : '分数'}" inputmode="decimal">`}
         ${it.sched ? `<button data-unsched="${h(s.id)}" title="不按这天补了（日历里那条也删掉）">取消日期</button>` : `<button data-skip="${h(s.id)}" title="这个人这一项不用补">不补</button>`}</div>`;
     }).join('');
     const x = it.sched;
-    const sub = x ? `<span class="due ${over ? 'over' : ''}">${h(L.dueLabel(it.due, now))}${x.note ? ' · ' + h(x.note) : ''}</span>${x.cal_id ? '<span class="tag cal">已进日历</span>' : ''}${dl ? `<span>登分截止 ${h(L.dueLabel(L.endOfDay(new Date(dl + 'T00:00:00')), now))}</span>` : ''}`
+    const sub = x ? `<span class="due ${over ? 'over' : ''}">${h(L.dueLabel(it.due, now))}${x.note ? ' · ' + h(x.note) : ''}</span>${x.cal_id ? '<span class="tag cal">已进日历</span>' : ''}${it.extra && it.item.missing ? '<span class="tag">成绩簿里还没有这项</span>' : ''}${dl ? `<span>登分截止 ${h(L.dueLabel(L.endOfDay(new Date(dl + 'T00:00:00')), now))}</span>` : ''}`
       : `<span>${it.students.length} 人没考</span>${dl ? `<span class="due ${over ? 'over' : ''}">登分截止 ${h(L.dueLabel(it.due, now))}</span>` : '<span>登分截止日未知</span>'}`;
     return `<div class="card" data-id="${h(it.id)}"><div class="body" data-toggle>
       <div class="tt">${h(it.title)}</div>
@@ -273,6 +277,7 @@ function bindCards() {
     });
     card.querySelectorAll('[data-skip]').forEach(b => b.onclick = () => skipMakeup(item, b.dataset.skip));
     card.querySelectorAll('[data-unsched]').forEach(b => b.onclick = () => unschedule(item, b.dataset.unsched));
+    card.querySelectorAll('[data-mkdone]').forEach(b => b.onclick = () => makeupDone(item, b.dataset.mkdone, card));
   });
 }
 
@@ -478,22 +483,37 @@ function askContext(now = new Date()) {
     const key = `${s.id}|${m.item.name}`;
     makeups.push({ key, name: s.name, eng_name: s.eng_name || '', class: m.className, num: s.num ?? null, item: m.item.name, scheduled: sched[key] || null });
   }));
+  // 花名册：邮件里约了、但补考清单里没有的人，云端靠它把发件人对上学号
+  const live = new Set(S.classes.filter(c => !(S.settings.tucked_classes || []).includes(c.id)).map(c => c.id));
+  const tracks = S.settings.gb_track || {};
+  const students = S.students.filter(st => st.active !== false && (live.has(st.class_id) || tracks[st.id] === 'xce'))
+    .map(st => ({ id: st.id, name: st.name, eng_name: st.eng_name || '', class: clsName(st.class_id), num: st.num ?? null }));
   const items = S.items.filter(x => (x.kind === 'task' || x.kind === 'email') && !x.done).slice(0, 80)
     .map(x => ({ id: x.id, kind: x.kind, title: x.title, due: x.due_at || null, sender: x.sender || null }));
   const off = -now.getTimezoneOffset(), p2 = n => String(Math.floor(Math.abs(n))).padStart(2, '0');
-  return { now: `${L.ymd(now)}T${hm(now)}${off >= 0 ? '+' : '-'}${p2(off / 60)}:${p2(off % 60)}`, weekday: '周' + WD[now.getDay()], grade_deadline: (S.state.makeup || {}).deadline || null, makeups, items };
+  return { now: `${L.ymd(now)}T${hm(now)}${off >= 0 ? '+' : '-'}${p2(off / 60)}:${p2(off % 60)}`, weekday: '周' + WD[now.getDay()], grade_deadline: (S.state.makeup || {}).deadline || null, makeups, students, items };
 }
 
+// 清单里的补考指的是谁、哪项：优先补考清单；不在清单里的（邮件约了、成绩簿里还没有）按「学号|考核项」从花名册认
+function makeupRef(c, key) {
+  const m = ((c.context || {}).makeups || []).find(x => x.key === key);
+  if (m) return m;
+  const i = String(key || '').indexOf('|'); if (i <= 0) return null;
+  const st = stuById(key.slice(0, i)), item = key.slice(i + 1).trim();
+  return st && item ? { key, name: st.name, class: clsName(st.class_id), item, extra: true } : null;
+}
 // 云端回来的清单 → 能显示、能勾的行；对不上现在面板的（人已经录了分、待办已经没了、类型不认识）标出来不让勾
 function planRows(c) {
   const known = new Map(((c.context || {}).makeups || []).map(m => [m.key, m]));
   const live = new Set(currentMakeups().flatMap(m => m.students.map(s => `${s.id}|${m.item.name}`)));
+  const scored = key => { const i = key.indexOf('|'); return S.exams.some(e => e.student_id === key.slice(0, i) && e.term === term() && e.name === key.slice(i + 1) && (e.raw != null && e.raw !== '' || e.score != null || e.grade)); };
   return (Array.isArray(c.plan) ? c.plan : []).map((a, i) => {
     a = a || {}; let text = '', bad = '';
     if (a.type === 'makeup_date') {
-      const m = known.get(a.key); const okDate = /^\d{4}-\d{2}-\d{2}$/.test(a.date || '') && !isNaN(new Date(a.date + 'T00:00:00'));
-      text = `补考 · ${m ? m.name : a.student || '?'} · ${m ? m.class + ' ' + m.item : a.item || ''} → ${okDate ? dayText(a.date, normHM(a.time)) : '日期看不懂'}${a.note ? ' · ' + a.note : ''}`;
-      if (!m || !live.has(a.key)) bad = '已经不在补考名单里（可能录过分了）';
+      const m = makeupRef(c, a.key); const okDate = /^\d{4}-\d{2}-\d{2}$/.test(a.date || '') && !isNaN(new Date(a.date + 'T00:00:00'));
+      text = `补考 · ${m ? m.name : a.student || '?'} · ${m ? m.class + ' ' + m.item : a.item || ''} → ${okDate ? dayText(a.date, normHM(a.time)) : '日期看不懂'}${a.note ? ' · ' + a.note : ''}${m && m.extra ? '（成绩簿里还没有这项，按邮件排）' : ''}`;
+      if (!m) bad = '对不上是哪个学生';
+      else if (m.extra ? scored(a.key) : !live.has(a.key)) bad = '已经录过分了';
       else if (!okDate) bad = '日期看不懂';
     } else if (a.type === 'todo') {
       const due = a.due && !isNaN(new Date(a.due)) ? new Date(a.due) : null;
@@ -586,7 +606,7 @@ async function applyPlan(c, rows) {
         await write(db => db.from('desk_items').update({ done: true, done_at: at, updated_at: at }).eq('id', a.item_id));
         S.items = S.items.filter(x => x.id !== a.item_id); nD++;
       } else if (a.type === 'makeup_date') {
-        const m = ctxM.get(a.key), prev = sched[a.key] || {}, time = normHM(a.time);
+        const m = ctxM.get(a.key) || makeupRef(c, a.key), prev = sched[a.key] || {}, time = normHM(a.time);
         const note = String(a.note || '').slice(0, 40);
         sched[a.key] = { date: a.date, time, note, source: a.source === 'email' ? 'email' : 'lynn', cal_id: prev.cal_id || null, set_at: new Date().toISOString() };
         calendar.push({ key: a.key, op: prev.cal_id ? 'update' : 'create', cal_id: prev.cal_id || null, title: `补考 · ${m.name}（${m.class} ${m.item}）`, date: a.date, time, note });
@@ -613,6 +633,7 @@ async function sendAsk(text) {
         m && { type: 'makeup_date', key: m.key, date: d2, time: '12:10', note: '午休', source: 'email', evidence: `${m.name} 12/15 回信：Wednesday lunch works` },
         ctx.makeups[1] && { type: 'makeup_date', key: ctx.makeups[1].key, date: L.ymd(new Date()), note: '放学后', source: 'lynn', evidence: '指令里说今天放学后' },
         { type: 'todo', title: '打印补考卷', due: L.endOfDay(new Date(Date.now() + 86400000)).toISOString(), weight: 'normal', source: 'lynn' },
+        ctx.students[0] && { type: 'makeup_date', key: `${ctx.students[0].id}|MT`, date: d2, note: '午休', source: 'email', evidence: `${ctx.students[0].name} 12/15 回信：MT Wednesday（成绩簿里还没有）` },
         { type: 'makeup_date', key: 'ghost|X', student: '已录分的人', item: '听写2', date: d2 },
       ].filter(Boolean) });
       if ($('#sheet .ask') && !$('#sheet').hidden) renderAsk(); else toast('Claude 想好了', openAsk, '看看');
@@ -679,6 +700,16 @@ async function pollAsk(id, rid, t0 = Date.now()) {
   setTimeout(step, 4000);
 }
 
+// 成绩簿里还没有这一项的补考：补完了就从面板拿掉（日历里那条留作记录）
+async function makeupDone(mk, sid, card) {
+  const key = `${sid}|${mk.item.name}`;
+  const prev = S.state.makeup_sched || {}; if (!prev[key]) return;
+  await leave(card);
+  const next = { ...prev }; delete next[key];
+  await setState('makeup_sched', next); render();
+  const s = stuById(sid);
+  toast(`${s ? s.name : sid} 的${mk.item.name}补完了（记得之后在成绩簿录分）`, async () => { await setState('makeup_sched', prev); render(); });
+}
 async function unschedule(mk, sid) {
   const key = `${sid}|${mk.item.name}`;
   const prev = S.state.makeup_sched || {}, x = prev[key]; if (!x) return;
