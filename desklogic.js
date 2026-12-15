@@ -171,6 +171,26 @@ export function splitScheduled(makeups, sched = {}) {
   return out;
 }
 
+// 邮件里约好、但补考清单里看不到的补考（成绩簿还没建这一项 / 还没录到六成 / 这人被设成整季不追）：
+// 以邮件为准（Lynn 12/15 定），按排期单独显示；录了分、或点「补完了」就消失。shown = 补考清单里已经有的「学号|考核项」
+export function extraScheduled({ sched = {}, shown = new Set(), students = [], classes = [], exams = [], settings = {}, term }) {
+  const cfgs = settings.gb_config || {};
+  const has = e => e && (e.raw != null && e.raw !== '' || e.score != null || e.grade);
+  const groups = [];
+  for (const [key, x] of Object.entries(sched)) {
+    if (shown.has(key) || !x || !x.date) continue;
+    const i = key.indexOf('|'); if (i <= 0) continue;
+    const sid = key.slice(0, i), name = key.slice(i + 1);
+    const s = students.find(t => t.id === sid && t.active !== false); if (!s || !name) continue;
+    if (has(exams.find(e => e.student_id === sid && e.term === term && e.name === name))) continue;
+    const c = classes.find(k => k.id === s.class_id) || {};
+    const cfg = cfgs[`${s.class_id}|${term}`];
+    const item = ((cfg && cfg.items) || []).find(it => it.name === name) || { id: 'x', name, mode: null, max: null, missing: true };
+    groups.push({ kind: 'makeup', id: `mkx:${c.id || s.class_id}:${name}`, classId: s.class_id, className: c.name || '', item, students: [s], due: null, weight: 'high', extra: true });
+  }
+  return splitScheduled(groups, sched);
+}
+
 // 第一次用时算出「整季不追」的人：收起的原班里，不去 XCE、也不在现在任何一个在用的班里的学生（按英文名对）。
 // 只算一次存起来，之后以存的为准（12/18 后班级还原也不会变）。
 export function initialExempt({ classes, students, settings }) {
